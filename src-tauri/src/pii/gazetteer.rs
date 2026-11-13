@@ -96,6 +96,13 @@ mod tests {
     }
 
     #[test]
+    fn finds_diagnoses_with_swedish_capitals() {
+        // The list has "ångest"; a sentence starts with "Ångest".
+        let hits = diagnoser("Ångest och ätstörning togs upp.");
+        assert_eq!(hits.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["Ångest", "ätstörning"]);
+    }
+
+    #[test]
     fn acronym_requires_uppercase() {
         assert_eq!(diagnoser("Diagnosen ADD noterades").len(), 1);
         assert!(diagnoser("vi vill add detta").is_empty());

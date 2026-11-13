@@ -13,12 +13,9 @@ use crate::docio::{self, Format};
 use crate::pii::dictionary::Dictionary;
 use crate::pii::gazetteer;
 use crate::pii::merge;
-use crate::pii::model::NerModel;
+use crate::pii::model::{NerModel, MODEL_CATEGORIES};
 use crate::pii::pseudonym::Pseudonymizer;
 use crate::pii::{rules, Category, Source, Span};
-
-const MODEL_CATEGORIES: [Category; 5] =
-    [Category::Person, Category::Plats, Category::Organisation, Category::Tid, Category::Handelse];
 
 pub struct ModelPaths {
     pub model: PathBuf,
@@ -208,7 +205,7 @@ impl Engine {
             }
         }
 
-        Ok(merge::resolve(spans, enabled))
+        Ok(merge::resolve(text, spans, enabled))
     }
 
     pub fn analyze_text(
@@ -587,6 +584,40 @@ mod tests {
         assert!(!written.contains("anna@example.se"));
         assert!(!written.contains("Anna Svensson"));
         assert!(written.contains("Personnummer 1"));
+    }
+
+    /// The name lists know "Lars-Erik" and "Bengtsson" but not "Krok"; the model finds the whole
+    /// name, and reads "Lund" (a surname in the lists) as a place. No part of the name may be left
+    /// in the masked text. Run with:
+    /// `cargo test --release --lib engine::tests::whole_name_is_masked_end_to_end -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn whole_name_is_masked_end_to_end() {
+        let engine = test_engine();
+        let text = "Rektorn Lars-Erik Bengtsson-Krok föreslog ett möte med BUP i Lund.".to_string();
+        let res = engine.analyze_text(text, Category::ALL.to_vec(), Vec::new(), false, &|_: &str| {}).unwrap();
+        for s in &res.spans {
+            println!("  [{:?}/{:?}] {} -> {}", s.category, s.source, s.text, s.replacement);
+        }
+        let masked = engine.anonymized_text(Vec::new()).unwrap();
+        println!("MASKED: {masked}");
+        for part in ["Lars", "Erik", "Bengtsson", "Krok"] {
+            assert!(!masked.contains(part), "\"{part}\" läckte: {masked}");
+        }
+        assert!(res.spans.iter().any(|s| s.text == "Lund" && s.category == Category::Plats), "Lund är en plats här");
+    }
+
+    /// One utterance ends with a name and the next begins with one. They must stay two masks, or
+    /// the transcript cannot be masked utterance by utterance. Run with:
+    /// `cargo test --release --lib engine::tests::names_in_adjacent_utterances_stay_apart -- --ignored`
+    #[test]
+    #[ignore]
+    fn names_in_adjacent_utterances_stay_apart() {
+        let engine = test_engine();
+        let segments = vec!["Jag pratade med Anna".to_string(), "Erik svarade inte.".to_string()];
+        engine.analyze_segments(segments, Category::ALL.to_vec(), Vec::new(), false, &|_: &str| {}).unwrap();
+        let masked = engine.anonymized_segments(Vec::new()).unwrap();
+        assert_eq!(masked, ["Jag pratade med Person 1", "Person 2 svarade inte."]);
     }
 
     #[test]

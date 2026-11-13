@@ -18,6 +18,11 @@ use super::{Category, Source, Span};
 /// Token budget per forward pass, leaving room for [CLS] and [SEP] within BERT's 512 limit.
 const MAX_TOKENS: usize = 510;
 
+/// Every category the model can answer with (see `map_label`). It knows nothing about diagnoses,
+/// medicines or the user's own terms.
+pub const MODEL_CATEGORIES: [Category; 5] =
+    [Category::Person, Category::Plats, Category::Organisation, Category::Tid, Category::Handelse];
+
 pub struct NerModel {
     session: Mutex<Session>,
     tokenizer: Tokenizer,
@@ -186,13 +191,16 @@ fn snap_to_word(text: &str, mut s: usize, mut e: usize) -> (usize, usize) {
 /// Merge consecutive same-category tokens into one span. Each token is first snapped to whole-word
 /// boundaries; adjacent same-category spans separated only by whitespace and/or hyphens are joined,
 /// so hyphenated/compound names ("Wilmer-Tjalve", "Bengtsson-Krok") stay a single entity.
+/// Never across a line break, though: paragraphs and utterances are joined by one, and a span over
+/// two of them cannot be masked paragraph by paragraph (`engine::ensure_paragraph_masks`).
 fn merge_token_spans(text: &str, tokens: Vec<(Category, usize, usize)>) -> Vec<Span> {
     let mut out: Vec<Span> = Vec::new();
     for (cat, s0, e0) in tokens {
         let (s, e) = snap_to_word(text, s0, e0);
         if let Some(last) = out.last_mut() {
             if last.category == cat && s >= last.start {
-                let joinable = s <= last.end || text[last.end..s].chars().all(|c| c.is_whitespace() || c == '-');
+                let joinable =
+                    s <= last.end || text[last.end..s].chars().all(|c| (c.is_whitespace() && c != '\n') || c == '-');
                 if joinable {
                     last.end = last.end.max(e);
                     last.text = text[last.start..last.end].to_string();
@@ -287,6 +295,14 @@ mod tests {
         let text = "Anna, Erik";
         let spans = merge_token_spans(text, vec![(Category::Person, 0, 4), (Category::Person, 6, 10)]);
         assert_eq!(spans.len(), 2);
+    }
+
+    #[test]
+    fn keeps_names_on_either_side_of_a_line_break_apart() {
+        // One utterance ends with a name and the next begins with one.
+        let text = "med Anna\nErik svarade";
+        let spans = merge_token_spans(text, vec![(Category::Person, 4, 8), (Category::Person, 9, 13)]);
+        assert_eq!(spans.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["Anna", "Erik"]);
     }
 
     /// Loads the real bundled model and runs NER. Run with:
