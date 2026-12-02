@@ -15,8 +15,9 @@ och ingen text lämnar maskinen, och ingen Python eller molntjänst behövs.
   och tidsmarkeringar under mötet, beslut och åtgärder med ansvarig och datum, uppföljning och ett
   samlat mötesunderlag att exportera.
 - **Transkribera** – ljud- och videofiler med KB-Whisper (tiny till large) eller den snabbare
-  Pianissimo (experimentell, svenska). Talare skiljs åt, uppspelningen följer texten ord för
-  ord, och texten går att rätta direkt. Även översättning till engelsk text.
+  Pianissimo (experimentell, svenska). Talare skiljs åt (upp till 20, och antalet går att
+  ändra efteråt utan att transkribera om), uppspelningen följer texten ord för ord, och texten
+  går att rätta direkt. Även översättning till engelsk text.
 - **Diktering** – håll Ctrl+Shift+Space (eller växla med Ctrl+Alt+Space) i vilket program som
   helst; texten skrivs in där markören står. Se [Diktering](docs/DIKTERING.md).
 - **Textklipp** – klipp en egen videoinspelning genom att stryka text i transkriptet och

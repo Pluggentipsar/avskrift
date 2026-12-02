@@ -197,6 +197,7 @@ mod tests {
             &audio.samples,
             Some(1),
             &|_| {},
+            &|_| {},
         )
         .unwrap();
         let utterances = crate::align::with_speakers(again, &turns);

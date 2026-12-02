@@ -44,16 +44,62 @@ fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 4))
 }
 
+/// Share of the progress bar for finding speech (segmentation); comparing voices (embeddings) gets the
+/// rest up to [`EMBED_END`], and grouping them the last percent. Measured on a 14 min recording with
+/// 4 threads (`long_audio_repeated`): finding speech 17 % of the time, comparing voices 83 %, grouping
+/// well under 1 % (it grows with the square of the length, so it gets a little room).
+const SEGMENT_SHARE: i32 = 17;
+const EMBED_END: i32 = 99;
+
+/// Overall progress 0–100, passed on only when the whole percent changes.
+struct Percent<'a> {
+    emit: &'a dyn Fn(i32),
+    last: std::cell::Cell<i32>,
+}
+
+impl<'a> Percent<'a> {
+    fn new(emit: &'a dyn Fn(i32)) -> Self {
+        emit(0);
+        Self { emit, last: std::cell::Cell::new(0) }
+    }
+    /// `done` of `total` steps within the span `from..to`. True when the percent changed.
+    fn step(&self, from: i32, to: i32, done: usize, total: usize) -> bool {
+        let p = from + ((to - from) as f64 * done as f64 / total.max(1) as f64) as i32;
+        let p = p.clamp(0, 100);
+        if p == self.last.get() {
+            return false;
+        }
+        self.last.set(p);
+        (self.emit)(p);
+        true
+    }
+}
+
+/// "13 600": thousands separated by a no-break space, as in Swedish.
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push('\u{a0}');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Run diarisation over 16 kHz mono `samples`.
 ///
 /// `num_speakers` forces a fixed speaker count when `Some`; `None` uses [`AUTO_SPEAKERS`]. The
-/// pyannote segmentation + embedding ONNX models come from [`crate::models`].
+/// pyannote segmentation + embedding ONNX models come from [`crate::models`]. `percent` gets the
+/// progress of this pass alone, from 0 to 100.
 pub fn diarize(
     segmentation_model: &Path,
     embedding_model: &Path,
     samples: &[f32],
     num_speakers: Option<usize>,
     progress: &dyn Fn(&str),
+    percent: &dyn Fn(i32),
 ) -> Result<Vec<SpeakerTurn>> {
     for (p, what) in [(segmentation_model, "segmenterings"), (embedding_model, "embedding")] {
         if !p.exists() {
@@ -62,12 +108,15 @@ pub fn diarize(
     }
 
     crate::work::check()?;
-    progress("Förbereder diarisering…");
+    progress("Förbereder talaruppdelningen…");
+    let pct = Percent::new(percent);
     let mut segmenter = Segmenter::load(segmentation_model)?;
     let mut embedder = Embedder::load(embedding_model)?;
 
-    progress("Identifierar talare…");
-    let labels = segmenter.run(samples)?;
+    progress("Identifierar talare: hittar tal i ljudet…");
+    let labels = segmenter.run(samples, &mut |done, total| {
+        pct.step(0, SEGMENT_SHARE, done, total);
+    })?;
     let meta = segmenter.meta;
     let turns = if labels.len() == 1 {
         // One window: the segmentation model's local speakers are the answer, no clustering.
@@ -77,22 +126,38 @@ pub fn diarize(
         if per_frame.iter().all(|&k| k == 0) {
             return Err(anyhow!("diariseringen hittade inga talare"));
         }
+        let todo = chunk_speaker_ranges(&meta, &labels);
+        let total = todo.len();
+        let compare = |done: usize| {
+            progress(&format!(
+                "Identifierar talare: jämför röster, {} av {} ljudavsnitt",
+                thousands(done),
+                thousands(total)
+            ))
+        };
+        compare(0);
         let mut pairs = Vec::new();
         let mut embeddings = Vec::new();
-        for (pair, ranges) in chunk_speaker_ranges(&meta, &labels) {
+        for (i, (pair, ranges)) in todo.into_iter().enumerate() {
             crate::work::check()?;
             if let Some(e) = embedder.compute(samples, &ranges, meta.sample_rate)? {
                 pairs.push(pair);
                 embeddings.push(e);
             }
+            if pct.step(SEGMENT_SHARE, EMBED_END, i + 1, total) {
+                compare(i + 1);
+            }
         }
         if embeddings.is_empty() {
             return Err(anyhow!("diariseringen hittade inga talare"));
         }
+        crate::work::check()?;
+        progress("Identifierar talare: grupperar rösterna…");
         let clusters = cluster(embeddings, num_speakers.unwrap_or(AUTO_SPEAKERS));
         let count = speaker_count(&meta, &labels, &pairs, &clusters, samples.len());
         segments(&finalize(&count, &per_frame))
     };
+    pct.step(0, 100, 1, 1);
 
     crate::work::check()?;
     let scale = meta.receptive_field_shift as f32 / meta.sample_rate as f32;
@@ -184,8 +249,8 @@ impl Segmenter {
     }
 
     /// Per-window speaker activity (frames × local speakers) for 10 s windows every 1 s; the last
-    /// partial window is zero-padded.
-    fn run(&mut self, samples: &[f32]) -> Result<Vec<Grid>> {
+    /// partial window is zero-padded. `done(windows done, windows)` after each window.
+    fn run(&mut self, samples: &[f32], done: &mut dyn FnMut(usize, usize)) -> Result<Vec<Grid>> {
         let (n, ws, shift) = (samples.len(), self.meta.window_size, self.meta.window_shift);
         if n == 0 {
             return Err(anyhow!("diariseringen fick inget ljud"));
@@ -195,7 +260,8 @@ impl Segmenter {
         if n > ws && !(n - ws).is_multiple_of(shift) {
             starts.push(starts.len() * shift);
         }
-        let mut out = Vec::with_capacity(starts.len());
+        let total = starts.len();
+        let mut out = Vec::with_capacity(total);
         let mut window = vec![0f32; ws];
         for start in starts {
             crate::work::check()?;
@@ -214,6 +280,7 @@ impl Segmenter {
                 grid.data[f * grid.cols..(f + 1) * grid.cols].copy_from_slice(self.powerset.row(best));
             }
             out.push(grid);
+            done(out.len(), total);
         }
         Ok(out)
     }
@@ -672,6 +739,28 @@ mod tests {
     }
 
     #[test]
+    fn progress_numbers() {
+        assert_eq!(thousands(7), "7");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(4200), "4\u{a0}200");
+        assert_eq!(thousands(13600), "13\u{a0}600");
+        assert_eq!(thousands(1_234_567), "1\u{a0}234\u{a0}567");
+        let seen = std::cell::RefCell::new(Vec::new());
+        let emit = |p: i32| seen.borrow_mut().push(p);
+        let pct = Percent::new(&emit);
+        for done in 1..=1000 {
+            pct.step(SEGMENT_SHARE, EMBED_END, done, 1000);
+        }
+        pct.step(0, 100, 1, 1);
+        let seen = seen.into_inner();
+        // Starts over at 0, one report per whole percent, ends at 100.
+        assert_eq!(seen.first(), Some(&0));
+        assert_eq!(seen[1], SEGMENT_SHARE);
+        assert_eq!(seen.len(), 1 + (EMBED_END - SEGMENT_SHARE + 1) as usize + 1);
+        assert_eq!(seen.last(), Some(&100));
+    }
+
+    #[test]
     fn powerset_mapping() {
         let m = powerset(7, 3, 2).unwrap();
         let rows: Vec<&[u8]> = (0..7).map(|r| m.row(r)).collect();
@@ -690,7 +779,21 @@ mod tests {
         let runs: usize = std::env::var("AVSKRIFT_DIARIZE_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
         for (i, speakers) in [Some(1), None, Some(2)].into_iter().cycle().take(runs.max(3)).enumerate() {
             let t = std::time::Instant::now();
-            let turns = diarize(&seg, &emb, &audio.samples, speakers, &|_| {}).unwrap();
+            // Time per stage (the text before ':' / ','), to check the progress bar's shares.
+            let stage = std::cell::RefCell::new(String::new());
+            let percents = std::cell::RefCell::new(Vec::new());
+            let progress = |m: &str| {
+                let name = m.split([',', '…']).next().unwrap_or(m).to_string();
+                if *stage.borrow() != name {
+                    println!("  {:>7.1?} {name}", t.elapsed());
+                    *stage.borrow_mut() = name;
+                }
+            };
+            let turns =
+                diarize(&seg, &emb, &audio.samples, speakers, &progress, &|p| percents.borrow_mut().push(p)).unwrap();
+            let percents = percents.into_inner();
+            assert_eq!((percents.first(), percents.last()), (Some(&0), Some(&100)));
+            assert!(percents.windows(2).all(|w| w[0] < w[1]), "progress only moves forward");
             let max = turns.iter().map(|t| t.speaker).max().unwrap();
             println!("run {i}: {speakers:?} -> {} turns, {} speakers, {:.1?}", turns.len(), max + 1, t.elapsed());
             assert!(turns.iter().all(|t| t.start < t.end && t.end <= audio.duration_s + 1.0));

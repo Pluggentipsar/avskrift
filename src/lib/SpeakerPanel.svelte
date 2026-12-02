@@ -1,11 +1,12 @@
 <script lang="ts">
-  import { summarizeSpeakers, type SpeakerUtterance } from './speakers';
+  import { SPEAKER_COUNTS, UNKNOWN_SPEAKERS_LABEL, summarizeSpeakers, type SpeakerUtterance } from './speakers';
   // Speakers in the transcript: listen to each one, give them a name from the participant list,
-  // merge two that are the same person, and (for meetings) split "Mötet" into the participants.
-  let { utterances, speakerLabels, participantNames = [], canSeparate = false, separateCount = $bindable(null), open = $bindable(false), busy = false, working = false, readonly = false,
+  // merge two that are the same person, and split the recording into voices again with another count:
+  // for a meeting the other participants ("Mötet"), for a transcribed file everyone (`meeting` false).
+  let { utterances, speakerLabels, participantNames = [], canSeparate = false, meeting = true, separateCount = $bindable(null), open = $bindable(false), busy = false, working = false, readonly = false,
     onrename, onmerge, onlisten, onseparate }: {
     utterances: SpeakerUtterance[]; speakerLabels: Record<string, string>; participantNames?: string[];
-    canSeparate?: boolean; separateCount?: number | null; open?: boolean; busy?: boolean; working?: boolean; readonly?: boolean;
+    canSeparate?: boolean; meeting?: boolean; separateCount?: number | null; open?: boolean; busy?: boolean; working?: boolean; readonly?: boolean;
     onrename: (id: string, name: string) => void; onmerge: (from: string, into: string) => void;
     onlisten: (start: number, end: number) => void; onseparate: (count: number | null) => void;
   } = $props();
@@ -14,7 +15,6 @@
   const split = $derived(speakers.some((s) => s.id.startsWith('TALARE_')));
   const name = (id: string) => speakerLabels[id] ?? id;
   const fmt = (s: number) => (s < 60 ? `${Math.round(s)} s` : `${Math.round(s / 60)} min`);
-  const counts = Array.from({ length: 12 }, (_, i) => i + 1);
 </script>
 
 <details class="speaker-panel" bind:open>
@@ -25,14 +25,19 @@
   {#if working}<p class="working" role="status">Skiljer på deltagarna i bakgrunden. Det tar några minuter för ett långt möte, och du kan fortsätta arbeta så länge.</p>{/if}
   {#if canSeparate && !readonly}
     <div class="separate">
-      <label>Övriga deltagare (utom dig)
-        <select aria-label="Antal röster i mötet" value={separateCount ?? ''} onchange={(e) => (separateCount = e.currentTarget.value ? +e.currentTarget.value : null)}>
-          <option value="">Gissa</option>
-          {#each counts as n}<option value={n}>{n}</option>{/each}
+      <label>{meeting ? 'Övriga deltagare (utom dig)' : 'Antal talare'}
+        <select aria-label={meeting ? 'Antal röster i mötet' : 'Antal talare i inspelningen'} value={separateCount ?? ''} onchange={(e) => (separateCount = e.currentTarget.value ? +e.currentTarget.value : null)}>
+          <option value="">{UNKNOWN_SPEAKERS_LABEL}</option>
+          {#each SPEAKER_COUNTS as n}<option value={n}>{n}</option>{/each}
         </select>
       </label>
-      <button class="primary" onclick={() => onseparate(separateCount)} disabled={busy}>{split ? 'Skilj på deltagarna igen' : 'Skilj på deltagarna'}</button>
-      <p class="hint">Delar upp det som hörs från mötet efter röst. Ange hur många som pratade, så blir det träffsäkrare. Din röst förblir ”Jag”.{split ? ' Görs det om försvinner namnen på Talare 1, 2 …' : ''}</p>
+      {#if meeting}
+        <button class="primary" onclick={() => onseparate(separateCount)} disabled={busy}>{split ? 'Skilj på deltagarna igen' : 'Skilj på deltagarna'}</button>
+        <p class="hint">Delar upp det som hörs från mötet efter röst. Ange hur många som pratade, så blir det träffsäkrare. Din röst förblir ”Jag”.{split ? ' Görs det om försvinner namnen på Talare 1, 2 …' : ''}</p>
+      {:else}
+        <button class="primary" onclick={() => onseparate(separateCount)} disabled={busy}>{split ? 'Dela upp talarna igen' : 'Dela upp i talare'}</button>
+        <p class="hint">Lyssnar igenom inspelningen igen och delar upp texten efter röst, utan att transkribera om. Texten och dina rättningar ändras inte. Ange hur många som pratar, så blir det träffsäkrare.{split ? ' Görs det om försvinner namnen på Talare 1, 2 …' : ''}</p>
+      {/if}
     </div>
   {/if}
   <datalist id="speaker-names">{#each participantNames as p}<option value={p}></option>{/each}</datalist>

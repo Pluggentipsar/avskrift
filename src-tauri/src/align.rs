@@ -42,23 +42,46 @@ pub fn split_meeting_speakers(
     turns: &[SpeakerTurn],
     meeting_label: &str,
 ) -> Vec<Utterance> {
+    reassign(
+        utterances,
+        turns,
+        |s| s.is_some_and(|s| s == meeting_label || s.starts_with("TALARE_")),
+        Some(meeting_label),
+    )
+}
+
+/// Split a transcribed file into speakers again, for example with another speaker count: every
+/// utterance labelled "TALARE_n" or not labelled at all gets the speaker it overlaps most in `turns`,
+/// as [`with_speakers`] does for a fresh transcription. Text, edits and word times are kept.
+pub fn resplit_speakers(utterances: Vec<Utterance>, turns: &[SpeakerTurn]) -> Vec<Utterance> {
+    reassign(utterances, turns, |s| s.is_none_or(|s| s.starts_with("TALARE_")), None)
+}
+
+/// Give the utterances `selected` picks the speaker "TALARE_1".. they overlap most in `turns`
+/// (numbered by first appearance), or `fallback` when no turn overlaps them.
+fn reassign(
+    utterances: Vec<Utterance>,
+    turns: &[SpeakerTurn],
+    selected: impl Fn(Option<&str>) -> bool,
+    fallback: Option<&str>,
+) -> Vec<Utterance> {
     let mut order: HashMap<usize, usize> = HashMap::new();
     let mut next = 1usize;
     utterances
         .into_iter()
         .map(|mut u| {
-            if u.speaker.as_deref().is_some_and(|s| s == meeting_label || s.starts_with("TALARE_")) {
-                u.speaker = Some(match dominant_speaker(u.start, u.end, turns) {
+            if selected(u.speaker.as_deref()) {
+                u.speaker = match dominant_speaker(u.start, u.end, turns) {
                     Some(cluster) => {
                         let n = *order.entry(cluster).or_insert_with(|| {
                             let v = next;
                             next += 1;
                             v
                         });
-                        format!("TALARE_{n}")
+                        Some(format!("TALARE_{n}"))
                     }
-                    None => meeting_label.to_string(),
-                });
+                    None => fallback.map(str::to_string),
+                };
             }
             u
         })
@@ -139,5 +162,35 @@ mod tests {
         // A second run with another speaker count re-splits the earlier TALARE_n, not just "Mötet".
         let again=split_meeting_speakers(first,&[SpeakerTurn{start:0.0,end:8.0,speaker:1}],"Mötet");
         assert_eq!(names(&again),["TALARE_1","Jag","TALARE_1","TALARE_1"]);
+    }
+
+    #[test]
+    fn file_resplit_matches_a_fresh_transcription_and_keeps_edits() {
+        let segs = vec![
+            RawSegment { start: 0.0, end: 2.0, text: "ett".into(), words: vec![] },
+            RawSegment { start: 2.0, end: 4.0, text: "två".into(), words: vec![] },
+            RawSegment { start: 4.0, end: 6.0, text: "tre".into(), words: vec![] },
+            RawSegment { start: 7.0, end: 8.0, text: "fyra".into(), words: vec![] },
+        ];
+        let two = [SpeakerTurn { start: 0.0, end: 4.0, speaker: 0 }, SpeakerTurn { start: 4.0, end: 6.0, speaker: 1 }];
+        let three = [
+            SpeakerTurn { start: 0.0, end: 2.0, speaker: 2 },
+            SpeakerTurn { start: 2.0, end: 4.0, speaker: 0 },
+            SpeakerTurn { start: 4.0, end: 6.0, speaker: 1 },
+            SpeakerTurn { start: 6.5, end: 8.0, speaker: 2 },
+        ];
+        let mut first = with_speakers(segs.clone(), &two);
+        first[1].text = "två, rättad".into();
+        let again = resplit_speakers(first, &three);
+        let fresh = with_speakers(segs, &three);
+        let speakers = |v: &[Utterance]| v.iter().map(|u| u.speaker.clone()).collect::<Vec<_>>();
+        assert_eq!(speakers(&again), speakers(&fresh));
+        assert_eq!(speakers(&again)[3].as_deref(), Some("TALARE_1"), "the first voice came back");
+        assert_eq!(again[1].text, "två, rättad");
+        // Speech no turn covers is left unlabelled, and an unlabelled utterance can get a speaker later.
+        let none = resplit_speakers(again, &[SpeakerTurn { start: 0.0, end: 2.0, speaker: 5 }]);
+        assert_eq!(speakers(&none), [Some("TALARE_1".into()), None, None, None]);
+        let back = resplit_speakers(none, &two);
+        assert_eq!(speakers(&back)[2].as_deref(), Some("TALARE_2"));
     }
 }

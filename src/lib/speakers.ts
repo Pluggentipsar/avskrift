@@ -20,6 +20,11 @@ export interface SpeakerSummary {
 
 const SAMPLE_MAX = 12;
 
+/** Speaker counts to choose from. Quality dialogues and management groups often have 10–14 voices. */
+export const SPEAKER_COUNTS = Array.from({ length: 20 }, (_, i) => i + 1);
+/** What the diariser does without a count: it splits into this many voices (`AUTO_SPEAKERS` in diarize.rs). */
+export const UNKNOWN_SPEAKERS_LABEL = "Vet inte (delar upp i fyra)";
+
 /** "TALARE_3" → "Talare 3"; other ids (Jag, Mötet, names) are shown as they are. */
 export function defaultSpeakerName(id: string): string {
   return id.startsWith("TALARE_") ? id.replace("TALARE_", "Talare ") : id;
@@ -56,6 +61,12 @@ export function mergeSpeakers<T extends SpeakerUtterance>(utterances: T[], from:
 /** True when the meeting side ("Mötet") is still one voice or has been split before. */
 export function hasMeetingVoices(utterances: SpeakerUtterance[]): boolean {
   return utterances.some((u) => u.speaker === "Mötet" || !!u.speaker?.startsWith("TALARE_"));
+}
+
+/** How many voices the diariser found ("TALARE_n"), or null when there are none. */
+export function voiceCount(utterances: SpeakerUtterance[]): number | null {
+  const n = new Set(utterances.map((u) => u.speaker).filter((s) => s?.startsWith("TALARE_"))).size;
+  return n > 0 ? n : null;
 }
 
 /** How many people a participant list names, or null (let the app guess) when it is empty. */

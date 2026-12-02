@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { countParticipants, hasMeetingVoices, mergeSpeakers, summarizeSpeakers, withDefaultLabels } from '../src/lib/speakers.ts';
+import { countParticipants, hasMeetingVoices, mergeSpeakers, summarizeSpeakers, voiceCount, withDefaultLabels } from '../src/lib/speakers.ts';
 
 const u = (start: number, end: number, speaker: string | null, text = '') => ({ start, end, speaker, text });
 
@@ -27,4 +27,9 @@ test('meeting voices and participant counts', () => {
   assert.equal(hasMeetingVoices([u(0, 1, 'Jag')]), false);
   assert.equal(countParticipants(['Kim', ' kim ', 'Alex', '']), 2);
   assert.equal(countParticipants([]), null);
+});
+
+test('voices found by the diariser, for the speaker count of a transcribed file', () => {
+  assert.equal(voiceCount([u(0, 1, 'TALARE_1'), u(1, 2, 'TALARE_2'), u(2, 3, 'TALARE_1'), u(3, 4, null), u(4, 5, 'Jag')]), 2);
+  assert.equal(voiceCount([u(0, 1, null), u(1, 2, 'Jag')]), null);
 });

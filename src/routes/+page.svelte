@@ -9,7 +9,7 @@
   import SummaryEditor from '$lib/SummaryEditor.svelte';
   import ProgressEta from '$lib/ProgressEta.svelte';
   import SpeakerPanel from '$lib/SpeakerPanel.svelte';
-  import { countParticipants, hasMeetingVoices, mergeSpeakers, withDefaultLabels } from '$lib/speakers';
+  import { SPEAKER_COUNTS, UNKNOWN_SPEAKERS_LABEL, countParticipants, hasMeetingVoices, mergeSpeakers, voiceCount, withDefaultLabels } from '$lib/speakers';
   import { copyMarkdown, readClipboardMarkdown } from '$lib/markdown';
   import Dictation from "$lib/Dictation.svelte";
   import Textklipp from "$lib/textklipp/Textklipp.svelte";
@@ -101,8 +101,8 @@
   let selectedModel = $state("kb-whisper-small");
   let language = $state("sv");
   let diarize = $state(true);
-  let autoSpeakers = $state(true);
-  let numSpeakers = $state(2);
+  /** Speakers to split the recording into; null = not known (the diariser then uses four). */
+  let numSpeakers = $state<number | null>(null);
   let translate = $state(false);
 
   let audioPath = $state<string | null>(null);
@@ -441,14 +441,14 @@
 
   async function openAudio() {
     if (busy || qaBusy || actionsBusy || recording || meetingActive || meetingBusy) return;
-    if (!(await flushCurrentSave())) return;
+    if (!(await saveOpenWorkFirst("Ljudfilen öppnades inte"))) return;
     const selected = await open({
       multiple: false,
       filters: [{ name: "Ljud", extensions: ["mp3", "wav", "m4a", "ogg", "flac", "webm", "mp4", "aac"] }],
     });
     if (typeof selected === "string") {
       await newProject();
-      if (currentJobId || saveState === "error") return;
+      if (currentJobId || saveState === "error") { showUnsaved("Ljudfilen öppnades inte"); return; }
       screen = "transcribe";
       audioPath = selected;
       audioName = selected.split(/[\\/]/).pop() ?? selected;
@@ -674,9 +674,32 @@
     showToast("Sammanfattningen är inklistrad");
   }
 
+  /** Save the open work before something replaces it. When that fails, say so instead of doing
+   *  nothing: the buttons stay enabled, so a silent stop looks like a click that never took. */
+  async function saveOpenWorkFirst(blocked: string): Promise<boolean> {
+    const from = screen;
+    let reason = "";
+    try {
+      if (await flushCurrentSave()) return true;
+      reason = saveError;
+    } catch (e) {
+      reason = String(e);
+    }
+    if (screen !== from) return false; // unsaved dictation: its own screen shows what went wrong
+    showUnsaved(blocked, reason);
+    return false;
+  }
+  /** `blocked` ("Ljudfilen öppnades inte") because the open work could not be saved. Also shows the
+   *  save banner with Försök spara igen, even when the save path itself did not set it. */
+  function showUnsaved(blocked: string, reason = "") {
+    saveState = "error";
+    saveError = reason || saveError || "Okänt fel.";
+    error = `${blocked}, eftersom det öppna arbetet först måste sparas och det gick inte. Försök spara igen överst, eller exportera en kopia om felet kvarstår.`;
+  }
+
   async function runTranscribe() {
     if (!audioPath || busy) return;
-    if (!(await flushCurrentSave())) return;
+    if (!(await saveOpenWorkFirst("Transkriberingen startade inte"))) return;
     busy = true;
     error = "";
     transcribePct = 0;
@@ -688,7 +711,7 @@
           model: selectedModel,
           language,
           diarize,
-          numSpeakers: diarize && !autoSpeakers ? numSpeakers : null,
+          numSpeakers: diarize ? numSpeakers : null,
           wordTimestamps,
           translate,
         },
@@ -708,6 +731,7 @@
         }
       }
       speakerLabels = labels;
+      separateCount = voiceCount(t.utterances);
       analysis = null;
       summaryDraft = "";
       meetingSysWav = null;
@@ -1334,6 +1358,47 @@
     }
   }
 
+  /** Split a transcribed file into speakers again with another count, without transcribing it again.
+   *  Text and edits stay; the new voices get fresh names (Ångra brings back the old split, not its names). */
+  async function separateFileSpeakers(count: number | null = separateCount) {
+    if (!canResplit || !transcript || !audioPath || busy || currentJobPending) return;
+    if (!(await saveOpenWorkFirst("Talarna delades inte upp igen"))) return;
+    const jobId = currentJobId;
+    const before = JSON.stringify(transcript.utterances);
+    busy = true;
+    error = "";
+    transcribePct = 0;
+    progressMsg = "Delar upp talarna igen…";
+    try {
+      const t = await invokeWork<Transcript>("separate_speakers", {
+        args: { audioPath, numSpeakers: count, transcript: $state.snapshot(transcript) },
+      });
+      if (currentJobId !== jobId) {
+        showToast("Avbröts – du bytte arbete under tiden.");
+        return;
+      }
+      if (JSON.stringify(transcript?.utterances) !== before) {
+        showToast("Texten ändrades under tiden, så talarna delades inte upp igen. Försök en gång till.");
+        return;
+      }
+      snapshotTranscript();
+      transcript = t;
+      speakerLabels = freshVoiceLabels(t);
+      separateCount = count;
+      speakerPanelOpen = true;
+      await pushTranscript();
+      const n = voiceCount(t.utterances) ?? 0;
+      showToast(n ? `Texten är uppdelad på ${n} talare. Ge dem namn under Talare.` : "Inga skilda röster hittades i inspelningen.");
+    } catch (e) {
+      if (isWorkCancelled(String(e))) showToast("Avbröts. Transkriptet är oförändrat.");
+      else error = String(e);
+    } finally {
+      busy = false;
+      transcribePct = null;
+      progressMsg = "";
+    }
+  }
+
   /** Re-run Whisper on the saved meeting WAVs with the chosen model — a full batch pass, usually
    *  better than the live result (pick a larger model for best quality). Resets to Jag/Mötet. */
   async function retranscribeMeeting() {
@@ -1731,6 +1796,8 @@
   let currentJobCreatedAt = $state<string | null>(null);
   let currentJobTitle = $state(""); // stable title for the active job (set once; survives re-transcribe/reopen)
   let currentJobType = $state<"transcribe" | "meeting" | "deidentify" | "summarize">("transcribe");
+  /** A transcribed file can be split into speakers again from its recording. */
+  const canResplit = $derived(currentJobType === "transcribe" && !meetingSysWav && !!audioPath && !!transcript?.utterances.length);
 
   // ---- Meeting workspace (B): notes, participants, actions, follow-up ----
   type ActionItem = { source?: {quote:string;start:number|null;jobId?:string}; id?:string; text: string; done: boolean; assignee: string; due: string };
@@ -2884,7 +2951,7 @@
       agenda=j.agenda??"";bookmarks=j.bookmarks??[];decisions=j.decisions??[];followupFrom=j.followupFrom??null;meetingWarning=j.meetingWarning??j.meetingError??"";playbackTrack="mix";
       notes = typeof j.notes === "string" ? j.notes : "";
       participants = Array.isArray(j.participants) ? j.participants : [];
-      separateCount = countParticipants(participants.map((p) => p.name));
+      separateCount = j.jobType === "transcribe" ? voiceCount(j.transcript?.utterances ?? []) : countParticipants(participants.map((p) => p.name));
       speakerPanelOpen = j.jobType === "meeting" && !!j.transcript?.utterances?.some((u: any) => u.speaker === "Mötet");
       actions = Array.isArray(j.actions) ? j.actions : [];
       followup = typeof j.followup === "string" ? j.followup : "";
@@ -3640,7 +3707,7 @@
           <label>Syfte och agenda<textarea bind:value={meetingAgenda} rows="3" placeholder="Valfritt – kan ändras under mötet"></textarea></label>
           <details><summary>Deltagare och sammanfattningsmall</summary><label>Deltagare, en per rad<textarea aria-label="Deltagare inför mötet" bind:value={meetingPeople} rows="3" placeholder="Alex; Samordnare"></textarea></label><label>Sammanfattningsmall<select bind:value={selectedTemplate}>{#each summaryTemplates as t}<option value={t.id}>{t.label}</option>{/each}</select></label></details>
           <div class="voices-setup"><label class="ai-toggle"><input type="checkbox" bind:checked={meetingSeparate} onchange={()=>{try{localStorage.setItem('avskrift.meetingSeparate',meetingSeparate?'1':'0');}catch{}}}/><span>Skilj på deltagarna när mötet är klart</span></label>
-          {#if meetingSeparate}<label>Övriga deltagare (utom dig)<select aria-label="Antal röster att leta efter" value={meetingVoiceCount??''} onchange={e=>meetingVoiceCount=e.currentTarget.value?+e.currentTarget.value:null}><option value="">{listedPeople?`Enligt deltagarlistan (${listedPeople})`:'Gissa'}</option>{#each Array.from({length:12},(_,i)=>i+1) as n}<option value={n}>{n}</option>{/each}</select></label>{/if}
+          {#if meetingSeparate}<label>Övriga deltagare (utom dig)<select aria-label="Antal röster att leta efter" value={meetingVoiceCount??''} onchange={e=>meetingVoiceCount=e.currentTarget.value?+e.currentTarget.value:null}><option value="">{listedPeople?`Enligt deltagarlistan (${listedPeople})`:UNKNOWN_SPEAKERS_LABEL}</option>{#each SPEAKER_COUNTS as n}<option value={n}>{n}</option>{/each}</select></label>{/if}
           <p class="hint">Det som hörs från mötet delas upp efter röst, så att du kan ge varje talare ett namn efteråt.</p></div>
           <details><summary>Spara som mötesmall</summary><div class="row"><input aria-label="Namn på mötesmall" bind:value={presetName}/><button class="btn" onclick={saveMeetingPreset} disabled={!presetName.trim()}>Spara mall</button></div></details>
           {#if followupActions.length}<div><p>{followupActions.length-excludedFollowup.length} öppna åtgärder följer med från föregående möte.</p>{#each followupActions as a}<label class="ai-toggle"><input type="checkbox" checked={!excludedFollowup.includes(a.id!)} onchange={e=>{excludedFollowup=e.currentTarget.checked?excludedFollowup.filter(id=>id!==a.id):[...excludedFollowup,a.id!];}}/><span>{a.text}</span></label>{/each}</div>{/if}
@@ -3794,15 +3861,12 @@
             <span>Identifiera talare (diarisering)<em>delar upp transkriptet per röst</em></span>
           </label>
           {#if diarize}
-            <label class="ai-toggle">
-              <input type="checkbox" bind:checked={autoSpeakers} />
-              <span>Räkna ut antal automatiskt</span>
-            </label>
-            {#if !autoSpeakers}
-              <label class="numrow">Antal talare
-                <input type="number" min="1" max="10" bind:value={numSpeakers} />
-              </label>
-            {/if}
+            <label class="count-label" for="speaker-count">Antal talare</label>
+            <select id="speaker-count" class="profile" bind:value={numSpeakers}>
+              <option value={null}>{UNKNOWN_SPEAKERS_LABEL}</option>
+              {#each SPEAKER_COUNTS as n}<option value={n}>{n}</option>{/each}
+            </select>
+            {#if numSpeakers === null}<p class="hint">Ange antalet om fler än fyra pratar, till exempel på ett möte med många deltagare.</p>{/if}
           {/if}
           <label class="ai-toggle">
             <input type="checkbox" bind:checked={wordTimestamps} disabled={isPianissimo} />
@@ -3994,7 +4058,8 @@
         </div>
       {:else}
         {#if busy || qaBusy || actionsBusy}
-          <div class="working" role="status" aria-live="polite"><span class="working-dot"></span>{progressMsg || "Arbetar…"}{#if transcribePct !== null} · {transcribePct}%{/if}</div>
+          <div class="working" role="status" aria-live="polite"><span class="working-dot"></span>{progressMsg || "Arbetar…"}</div>
+          {#if busy && transcribePct !== null}<div class="working-progress"><ProgressEta pct={transcribePct} /></div>{/if}
         {/if}
         {#if audioSrc}
           <div class="player">
@@ -4070,9 +4135,9 @@
           </div>
           {#if speakerOptions.length}
             <SpeakerPanel utterances={transcript?.utterances ?? []} {speakerLabels} participantNames={participants.map((p) => p.name.trim()).filter(Boolean)}
-              canSeparate={!!meetingSysWav} bind:separateCount bind:open={speakerPanelOpen} busy={busy || separatingVoices.includes(currentJobId ?? "")}
+              canSeparate={!!meetingSysWav || canResplit} meeting={!!meetingSysWav} bind:separateCount bind:open={speakerPanelOpen} busy={busy || separatingVoices.includes(currentJobId ?? "")}
               working={separatingVoices.includes(currentJobId ?? "")} readonly={currentJobPending}
-              onrename={renameSpeaker} onmerge={mergeSpeaker} onlisten={listenTo} onseparate={(n) => void separateMeetingVoices(n)} />
+              onrename={renameSpeaker} onmerge={mergeSpeaker} onlisten={listenTo} onseparate={(n) => void (meetingSysWav ? separateMeetingVoices(n) : separateFileSpeakers(n))} />
           {/if}
           {#key currentJobId}
             <TranscriptView bind:this={transcriptView} utterances={transcript?.utterances??[]} {speakerLabels} {speakerOptions} {playing} {currentTime} {editMode} {editingIdx} bind:editText
@@ -4459,8 +4524,7 @@
   .voices-setup .hint { margin: 0; }
   .ai-toggle { display: flex; align-items: flex-start; gap: 9px; margin-top: 10px; font-size: 13px; color: var(--muted); }
   .ai-toggle em { font-style: normal; color: var(--faint); display: block; margin-top: 2px; font-size: 12px; }
-  .numrow { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; font-size: 13.5px; }
-  .numrow input { width: 64px; font: inherit; padding: 6px 8px; border: 1px solid var(--line-2); border-radius: 3px; }
+  .count-label { display: block; margin: 12px 0 6px; font-size: 13.5px; }
   input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--ink); }
 
   .dl { height: 6px; background: var(--line); border-radius: 3px; margin-top: 9px; overflow: hidden; }
@@ -4716,6 +4780,7 @@
   .ai-open-label { font-size: 13px; font-weight: 600; color: var(--muted); margin-right: 2px; }
   .btn.small { padding: 6px 10px; font-size: 13px; }
   .working { display: inline-flex; align-items: center; gap: 8px; align-self: flex-start; background: color-mix(in srgb, var(--accent) 8%, var(--bg)); color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 18%, var(--bg)); border-radius: 3px; padding: 5px 13px; font-size: 12.5px; font-weight: 600; margin-bottom: 12px; }
+  .working-progress { max-width: 460px; margin: -4px 0 14px; }
   .working-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: workpulse 1s ease-in-out infinite; }
   .rev-speaker { font-weight: 600; color: var(--muted); }
   .t-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
