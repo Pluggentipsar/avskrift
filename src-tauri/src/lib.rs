@@ -641,6 +641,9 @@ fn run_transcription(app: &AppHandle, args: TranscribeArgs) -> anyhow::Result<Tr
         )?
     };
 
+    let percent = |p: i32| {
+        let _ = app.emit("avskrift:percent", p);
+    };
     let mut utterances = if args.diarize {
         let turns = diarize::diarize(
             &backend.paths.diar_segmentation,
@@ -648,6 +651,7 @@ fn run_transcription(app: &AppHandle, args: TranscribeArgs) -> anyhow::Result<Tr
             &audio.samples,
             args.num_speakers,
             &progress,
+            &percent,
         )?;
         align::with_speakers(raw, &turns)
     } else {
@@ -984,7 +988,7 @@ fn separate_finished_meeting(app: &AppHandle, args: &StopMeetingArgs, sys_wav: &
         let _ = app.emit("avskrift:meeting-voices", payload);
     };
     let backend = app.state::<Backend>();
-    let result = split_meeting_voices(app, sys_wav, transcript.utterances.clone(), args.num_speakers, &|_: &str| {})
+    let result = split_meeting_voices(app, sys_wav, transcript.utterances.clone(), args.num_speakers, &|_: &str| {}, &|_| {})
         .and_then(|utterances| {
             let split = Transcript { utterances, ..transcript.clone() };
             let mut applied = false;
@@ -1157,12 +1161,61 @@ fn run_diarize_meeting(app: &AppHandle, args: DiarizeMeetingArgs) -> anyhow::Res
         .ok_or_else(|| anyhow::anyhow!("Inget mötestranskript att separera."))?;
 
     let transcript = Transcript {
-        utterances: split_meeting_voices(app, &args.system_wav_path, current.utterances, args.num_speakers, &progress)?,
+        utterances: split_meeting_voices(app, &args.system_wav_path, current.utterances, args.num_speakers, &progress, &|p| {
+            let _ = app.emit("avskrift:percent", p);
+        })?,
         language: current.language,
         model: current.model,
         diarized: true,
     };
     *backend.transcript.lock().unwrap() = Some(transcript.clone());
+    progress("Klar");
+    Ok(transcript)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SeparateSpeakersArgs {
+    /// The transcribed recording.
+    audio_path: String,
+    num_speakers: Option<usize>,
+    /// The transcript as it is now, with the user's edits.
+    transcript: Transcript,
+}
+
+/// Split a transcribed file into speakers again, for example with the right number once the
+/// introductions are read, without transcribing it again: the recording is diarised anew and every
+/// utterance gets the speaker it overlaps most. Text, edits and word times are kept.
+#[tauri::command]
+async fn separate_speakers(app: AppHandle, args: SeparateSpeakersArgs, work_id: Option<String>) -> Result<Transcript, String> {
+    tauri::async_runtime::spawn_blocking(move || work::run(work_id, || run_separate_speakers(&app, args)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+fn run_separate_speakers(app: &AppHandle, args: SeparateSpeakersArgs) -> anyhow::Result<Transcript> {
+    let backend = app.state::<Backend>();
+    let progress = |m: &str| emit(app, m);
+    progress("Läser ljudfil…");
+    let audio = audio::load(Path::new(&args.audio_path))
+        .map_err(|e| anyhow::anyhow!("Ljudfilen kunde inte läsas: {e}. Finns den kvar på samma plats?"))?;
+    let turns = diarize::diarize(
+        &backend.paths.diar_segmentation,
+        &backend.paths.diar_embedding,
+        &audio.samples,
+        args.num_speakers.filter(|&n| n > 0),
+        &progress,
+        &|p| {
+            let _ = app.emit("avskrift:percent", p);
+        },
+    )?;
+    let transcript = Transcript {
+        utterances: align::resplit_speakers(args.transcript.utterances, &turns),
+        diarized: true,
+        ..args.transcript
+    };
+    work::commit(|| *backend.transcript.lock().unwrap() = Some(transcript.clone()))?;
     progress("Klar");
     Ok(transcript)
 }
@@ -1175,6 +1228,7 @@ fn split_meeting_voices(
     utterances: Vec<transcript::Utterance>,
     num_speakers: Option<usize>,
     progress: &dyn Fn(&str),
+    percent: &dyn Fn(i32),
 ) -> anyhow::Result<Vec<transcript::Utterance>> {
     if !utterances.iter().any(|u| u.speaker.as_deref().is_some_and(|s| s == "Mötet" || s.starts_with("TALARE_"))) {
         return Ok(utterances);
@@ -1189,6 +1243,7 @@ fn split_meeting_voices(
         &audio.samples,
         num_speakers.filter(|&n| n > 0),
         progress,
+        percent,
     )?;
     Ok(align::split_meeting_speakers(utterances, &turns, "Mötet"))
 }
@@ -2041,6 +2096,7 @@ pub fn run() {
             start_meeting,
             stop_meeting,
             diarize_meeting,
+            separate_speakers,
             retranscribe_meeting,
             ask_transcript,
             update_transcript,

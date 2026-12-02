@@ -276,6 +276,7 @@ pub fn import(paths: &ModelPaths, args: &ImportArgs, progress: &dyn Fn(&str), pc
                 &audio.samples,
                 args.num_speakers,
                 progress,
+                &|_| {},
             )?;
             crate::align::with_speakers(raw, &turns)
         } else {
