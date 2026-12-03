@@ -69,6 +69,94 @@ export function voiceCount(utterances: SpeakerUtterance[]): number | null {
   return n > 0 ? n : null;
 }
 
+/** Someone saying their own name ("Jag heter Kim", "Kim heter jag", "Mitt namn är Kim Ek"). */
+export interface Introduction {
+  speaker: string | null;
+  name: string;
+  start: number;
+  text: string;
+}
+
+// A name is one to three capitalised words. Case is checked by hand: with the `i` flag, \p{Lu} would
+// match lower case too, and a lower-case word after "jag heter" is rarely a name.
+const NAME = "\\p{Lu}[\\p{L}'’-]*(?:\\s+\\p{Lu}[\\p{L}'’-]*){0,2}";
+const INTRO_PATTERNS = [
+  new RegExp(`(?<!\\p{L})(?:[Jj]ag heter|[Mm]itt namn är|[Jj]ag kallas)\\s+(${NAME})`, "gu"),
+  new RegExp(`(?<!\\p{L})(${NAME})\\s+heter jag(?!\\p{L})`, "gu"),
+  // "Jag är Kim" only when the name ends the clause: "jag är Rektor för…" is not a name.
+  new RegExp(`(?<!\\p{L})[Jj]ag är\\s+(${NAME})(?=\\s*(?:[,.!?;:]|$|(?:och|här|från|som|på|i)(?!\\p{L})))`, "gu"),
+];
+/** Capitalised words that start or end a clause but are not names. */
+const NOT_NAMES = new Set(
+  "jag och men ja jo nej hej hallå så då nu okej alltså eh ehm öh mm vad vem det den här där vi ni han hon de dom tack god godmorgon goddag välkommen jaha precis".split(" "),
+);
+
+function cleanName(raw: string): string | null {
+  const words = raw.split(/\s+/);
+  while (words.length && NOT_NAMES.has(words[0].toLowerCase())) words.shift();
+  while (words.length && NOT_NAMES.has(words[words.length - 1].toLowerCase())) words.pop();
+  return words.length ? words.join(" ") : null;
+}
+
+/** Everyone who says their name, in order. */
+export function introductions(utterances: SpeakerUtterance[]): Introduction[] {
+  const found: Introduction[] = [];
+  for (const u of utterances) {
+    const hits: { at: number; name: string }[] = [];
+    for (const re of INTRO_PATTERNS) {
+      for (const m of u.text.matchAll(re)) {
+        const name = cleanName(m[1]);
+        if (name) hits.push({ at: m.index ?? 0, name });
+      }
+    }
+    hits.sort((a, b) => a.at - b.at);
+    for (const h of hits) found.push({ speaker: u.speaker ?? null, name: h.name, start: u.start, text: u.text });
+  }
+  return found;
+}
+
+/** "Kim" and "Kim Ek" are the same person; the longer form is kept. */
+const nameKey = (name: string) => name.split(/\s+/)[0].toLowerCase();
+
+function distinctNames(intros: Introduction[]): string[] {
+  const by = new Map<string, string>();
+  for (const i of intros) {
+    const key = nameKey(i.name), seen = by.get(key);
+    if (!seen || i.name.length > seen.length) by.set(key, i.name);
+  }
+  return [...by.values()];
+}
+
+/** The different names people give themselves, in order of first appearance. `skip` leaves out a
+ *  speaker's own introductions (in a meeting "Jag", who is not among the other participants). */
+export function introducedNames(utterances: SpeakerUtterance[], skip: string[] = []): string[] {
+  return distinctNames(introductions(utterances).filter((i) => !skip.includes(i.speaker ?? "")));
+}
+
+/** A name to suggest for each voice ("TALARE_n") that still has its default name and introduced
+ *  exactly one person. No guess when a voice introduced two people (two people heard as one), or when
+ *  two voices introduced the same person (one person heard as two: merge them instead). */
+export function nameSuggestions(utterances: SpeakerUtterance[], labels: Record<string, string>): Record<string, Introduction> {
+  const by = new Map<string, Introduction[]>();
+  for (const i of introductions(utterances)) {
+    if (!i.speaker?.startsWith("TALARE_")) continue;
+    by.set(i.speaker, [...(by.get(i.speaker) ?? []), i]);
+  }
+  const single = [...by].flatMap(([id, intros]) => {
+    const names = distinctNames(intros);
+    return names.length === 1 ? [{ id, intros, name: names[0] }] : [];
+  });
+  const voicesPerName = new Map<string, number>();
+  for (const s of single) voicesPerName.set(nameKey(s.name), (voicesPerName.get(nameKey(s.name)) ?? 0) + 1);
+  const out: Record<string, Introduction> = {};
+  for (const { id, intros, name } of single) {
+    const label = labels[id]?.trim();
+    if (voicesPerName.get(nameKey(name))! > 1 || (label && label !== defaultSpeakerName(id))) continue;
+    out[id] = { ...intros.find((i) => nameKey(i.name) === nameKey(name))!, name };
+  }
+  return out;
+}
+
 /** How many people a participant list names, or null (let the app guess) when it is empty. */
 export function countParticipants(names: string[]): number | null {
   const n = new Set(names.map((s) => s.trim().toLowerCase()).filter(Boolean)).size;

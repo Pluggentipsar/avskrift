@@ -154,6 +154,12 @@ impl ModelPaths {
         crate::textklipp::Tools { ffmpeg: self.ffmpeg.clone(), ffprobe: self.ffprobe.clone() }
     }
 
+    /// Where diarisation keeps what it learned about recordings' voices (`diarize::cache`), next to the
+    /// jobs in the writable app data dir.
+    pub fn voices_dir(&self) -> PathBuf {
+        self.jobs_dir.parent().unwrap_or(&self.jobs_dir).join("voices")
+    }
+
     /// Full path to a Whisper model file by id.
     pub fn whisper_file(&self, id: &str) -> PathBuf {
         self.whisper_dir.join(format!("{id}.bin"))

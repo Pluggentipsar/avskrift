@@ -9,7 +9,7 @@
   import SummaryEditor from '$lib/SummaryEditor.svelte';
   import ProgressEta from '$lib/ProgressEta.svelte';
   import SpeakerPanel from '$lib/SpeakerPanel.svelte';
-  import { SPEAKER_COUNTS, UNKNOWN_SPEAKERS_LABEL, countParticipants, hasMeetingVoices, mergeSpeakers, voiceCount, withDefaultLabels } from '$lib/speakers';
+  import { SPEAKER_COUNTS, UNKNOWN_SPEAKERS_LABEL, countParticipants, hasMeetingVoices, mergeSpeakers, nameSuggestions, voiceCount, withDefaultLabels } from '$lib/speakers';
   import { copyMarkdown, readClipboardMarkdown } from '$lib/markdown';
   import Dictation from "$lib/Dictation.svelte";
   import Textklipp from "$lib/textklipp/Textklipp.svelte";
@@ -1292,7 +1292,7 @@
     speakerPanelOpen = true;
     await invoke("update_transcript", { transcript });
     const n = new Set(split.utterances.map((u) => u.speaker).filter((x) => x?.startsWith("TALARE_"))).size;
-    showToast(n ? `${n} ${n === 1 ? "röst" : "röster"} hittades i mötet. Ge dem namn under Talare.` : "Inga skilda röster hittades i mötesljudet.");
+    showToast(n ? `${n} ${n === 1 ? "röst" : "röster"} hittades i mötet. ${namesHint(split)}` : "Inga skilda röster hittades i mötesljudet.");
   }
 
   async function askMeeting(){
@@ -1301,6 +1301,12 @@
     qaBusy=true;error='';
     try{const text=await summaryInputText();const answer=await invokeWork<string>('ask_transcript',{args:{question,transcriptText:text,model:selectedSummaryModel}});if(currentJobId===id){qaHistory=[...qaHistory,{q:question,a:answer}];qaQuestion='';}}
     catch(e){error=String(e);}finally{qaBusy=false;progressMsg='';}
+  }
+
+  /** What to say about naming the voices after a split: how many said their name, if any did. */
+  function namesHint(t: Transcript): string {
+    const k = Object.keys(nameSuggestions(t.utterances, speakerLabels)).length;
+    return k ? `${k} av dem säger sitt namn – se förslagen under Talare.` : "Ge dem namn under Talare.";
   }
 
   /** Names after a new split: the new TALARE_n are different people than before, so their old names go. */
@@ -1348,7 +1354,7 @@
       dirty = false;
       await saveCurrentJob("meeting");
       const n = new Set(t.utterances.map((u) => u.speaker).filter((s) => s?.startsWith("TALARE_"))).size;
-      showToast(n ? `${n} ${n === 1 ? "röst" : "röster"} hittades i mötet. Ge dem namn under Talare.` : "Inga skilda röster hittades i mötesljudet.");
+      showToast(n ? `${n} ${n === 1 ? "röst" : "röster"} hittades i mötet. ${namesHint(t)}` : "Inga skilda röster hittades i mötesljudet.");
     } catch (e) {
       if (isWorkCancelled(String(e))) showToast("Avbröts. Transkriptet är oförändrat.");
       else error = String(e);
@@ -1388,7 +1394,7 @@
       speakerPanelOpen = true;
       await pushTranscript();
       const n = voiceCount(t.utterances) ?? 0;
-      showToast(n ? `Texten är uppdelad på ${n} talare. Ge dem namn under Talare.` : "Inga skilda röster hittades i inspelningen.");
+      showToast(n ? `Texten är uppdelad på ${n} talare. ${namesHint(t)}` : "Inga skilda röster hittades i inspelningen.");
     } catch (e) {
       if (isWorkCancelled(String(e))) showToast("Avbröts. Transkriptet är oförändrat.");
       else error = String(e);
@@ -2712,9 +2718,9 @@
 
   function openExport(initial: string) {
     exportChoices = [];
-    if (transcript) exportChoices.push({ id: "transcript", label: "Transkript", formats: hasWords ? ["txt", "docx", "srt", "vtt", "vtt-words"] : ["txt", "docx", "srt", "vtt"], status: "Transkript med dina rättningar och talarnamn. Ingen maskering tillämpas.", timestamps: true });
+    if (transcript) exportChoices.push({ id: "transcript", label: "Transkript", formats: hasWords ? ["txt", "docx", "srt", "vtt", "vtt-words", "json"] : ["txt", "docx", "srt", "vtt", "json"], status: "Transkript med dina rättningar och talarnamn. Ingen maskering tillämpas.", timestamps: true });
     if (srcText) exportChoices.push({ id: "source", label: "Källtext", formats: ["txt", "docx"], status: "Din aktuella källtext. Ingen maskering tillämpas." });
-    if (analysis) exportChoices.push({ id: "anon", label: "Avidentifierad text", formats: deidentDoc ? ["txt", "docx"] : ["txt", "docx", "srt", "vtt"], status: "Valda maskeringar tillämpas. Kontrollera hela texten och eventuella talarnamn före delning.", timestamps: !deidentDoc });
+    if (analysis) exportChoices.push({ id: "anon", label: "Avidentifierad text", formats: deidentDoc ? ["txt", "docx"] : ["txt", "docx", "srt", "vtt", "json"], status: "Valda maskeringar tillämpas. Kontrollera hela texten och eventuella talarnamn före delning.", timestamps: !deidentDoc });
     if (summaryDraft) exportChoices.push({ id: "summary", label: "Sammanfattning / utkast", formats: ["txt", "docx"], status: "AI-utkast med dina redigeringar. Kontrollera innehållet mot källan.", appendTranscript: !!transcript, timestamps: !!transcript });
     if (wsHasContent) exportChoices.push({ id: "notes", label: "Anteckningar och åtgärder", formats: ["txt", "docx"], status: "Deltagare, egna anteckningar, åtgärder och uppföljning." });
     if(currentJobType==='meeting')exportChoices.unshift({id:'meeting',label:'Mötesunderlag',formats:['txt','docx'],sections:[{id:'agenda',label:'Agenda'},{id:'summary',label:'Sammanfattning'},{id:'decisions',label:'Beslut'},{id:'notes',label:'Anteckningar och åtgärder'}],status:'Agenda, sammanfattningsutkast, beslut, egna anteckningar och åtgärder. Granska före delning.',appendTranscript:!!transcript,timestamps:!!transcript});

@@ -16,7 +16,8 @@ och ingen text lämnar maskinen, och ingen Python eller molntjänst behövs.
   samlat mötesunderlag att exportera.
 - **Transkribera** – ljud- och videofiler med KB-Whisper (tiny till large) eller den snabbare
   Pianissimo (experimentell, svenska). Talare skiljs åt (upp till 20, och antalet går att
-  ändra efteråt utan att transkribera om), uppspelningen följer texten ord för ord, och texten
+  ändra efteråt på några sekunder utan att transkribera om), och den som säger sitt namn får det
+  som förslag. Uppspelningen följer texten ord för ord, och texten
   går att rätta direkt. Även översättning till engelsk text.
 - **Diktering** – håll Ctrl+Shift+Space (eller växla med Ctrl+Alt+Space) i vilket program som
   helst; texten skrivs in där markören står. Se [Diktering](docs/DIKTERING.md).
@@ -30,7 +31,7 @@ och ingen text lämnar maskinen, och ingen Python eller molntjänst behövs.
   Utkasten markeras som AI-genererade och ska granskas.
 - **Bibliotek och åtaganden** – allt sparas och söks lokalt, med mappar, fästa och arkiverade
   arbeten och en samlad lista över åtaganden.
-- **Export** – text, Word (.docx) och undertexter (.srt, .vtt), i original eller avidentifierat.
+- **Export** – text, Word (.docx), undertexter (.srt, .vtt) och JSON för andra program ([format](docs/JSON-FORMAT.md)), i original eller avidentifierat.
 
 > Ingen automatik fångar allt. Granska transkript, maskningar och utkast innan du delar dem.
 

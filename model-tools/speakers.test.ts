@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { countParticipants, hasMeetingVoices, mergeSpeakers, summarizeSpeakers, voiceCount, withDefaultLabels } from '../src/lib/speakers.ts';
+import { countParticipants, hasMeetingVoices, introducedNames, introductions, mergeSpeakers, nameSuggestions, summarizeSpeakers, voiceCount, withDefaultLabels } from '../src/lib/speakers.ts';
 
 const u = (start: number, end: number, speaker: string | null, text = '') => ({ start, end, speaker, text });
 
@@ -32,4 +32,41 @@ test('meeting voices and participant counts', () => {
 test('voices found by the diariser, for the speaker count of a transcribed file', () => {
   assert.equal(voiceCount([u(0, 1, 'TALARE_1'), u(1, 2, 'TALARE_2'), u(2, 3, 'TALARE_1'), u(3, 4, null), u(4, 5, 'Jag')]), 2);
   assert.equal(voiceCount([u(0, 1, null), u(1, 2, 'Jag')]), null);
+});
+
+test('people who say their name are found, in the ways Swedish introductions go', () => {
+  const names = (text: string) => introductions([u(0, 1, 'TALARE_1', text)]).map((i) => i.name);
+  assert.deepEqual(names('Hej, jag heter Kim och är rektor.'), ['Kim']);
+  assert.deepEqual(names('Och Robin Ek heter jag, jag är lärare.'), ['Robin Ek']);
+  assert.deepEqual(names('Mitt namn är Åsa Öberg.'), ['Åsa Öberg']);
+  assert.deepEqual(names('Jag är Sam, specialpedagog.'), ['Sam']);
+  assert.deepEqual(names('Ja, jag är Elevhälsans representant på skolan'), [], 'a capitalised word inside a clause is not a name');
+  assert.deepEqual(names('jag är rektor här, jag heter inte så mycket'), []);
+  assert.deepEqual(names('Jag heter Kim Jag jobbar här'), ['Kim'], 'a missed full stop does not make "Jag" a surname');
+  assert.deepEqual(names('Vad heter jag nu igen?'), []);
+});
+
+const names = (s: Record<string, { name: string }>) => Object.fromEntries(Object.entries(s).map(([id, i]) => [id, i.name]));
+
+test('the introduction round gives a count and a name for each voice that introduced one person', () => {
+  const t = [
+    u(0, 3, 'TALARE_1', 'Jag heter Kim.'),
+    u(3, 6, 'TALARE_2', 'Sam heter jag.'),
+    u(6, 9, 'TALARE_2', 'Och jag heter Robin.'),
+    u(9, 12, 'TALARE_3', 'Jag heter Alva Ek, förresten.'),
+    u(12, 15, 'Jag', 'Jag heter Alex och leder mötet.'),
+    u(15, 18, 'TALARE_4', 'Jag håller med.'),
+  ];
+  assert.deepEqual(introducedNames(t), ['Kim', 'Sam', 'Robin', 'Alva Ek', 'Alex']);
+  assert.deepEqual(introducedNames(t, ['Jag']), ['Kim', 'Sam', 'Robin', 'Alva Ek'], 'in a meeting your own name is not one of the others');
+  const s = nameSuggestions(t, { TALARE_1: 'Talare 1', TALARE_2: 'Talare 2', TALARE_3: 'Talare 3' });
+  assert.deepEqual(names(s), { TALARE_1: 'Kim', TALARE_3: 'Alva Ek' }, 'two people in one voice get no guess, and "Jag" is not a voice');
+  assert.equal(s.TALARE_1.text, 'Jag heter Kim.');
+  assert.deepEqual(Object.keys(nameSuggestions(t, { TALARE_1: 'Rektorn' })), ['TALARE_3'], 'a name the user gave is kept');
+});
+
+test('one person heard as two voices is one name, and neither voice gets a guess', () => {
+  const t = [u(0, 3, 'TALARE_1', 'Jag heter Kim.'), u(3, 6, 'TALARE_4', 'Ja, Kim Ek heter jag.'), u(6, 9, 'TALARE_2', 'Jag heter Sam.')];
+  assert.deepEqual(introducedNames(t), ['Kim Ek', 'Sam'], 'Kim and Kim Ek are one person, with the longer name');
+  assert.deepEqual(names(nameSuggestions(t, {})), { TALARE_2: 'Sam' });
 });

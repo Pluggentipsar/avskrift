@@ -121,7 +121,7 @@ const finish=(page)=>page.evaluate(t=>window.__finishTranscribe(Promise.resolve(
    await page.evaluate(t=>window.__finishSeparate(Promise.resolve({...t,utterances:[
     {...t.utterances[0],speaker:'TALARE_1'},{...t.utterances[1],speaker:'TALARE_2'},
     {start:6,end:9,speaker:'TALARE_3',text:'Jag heter Robin.',words:[]}]})),transcript);
-   await page.getByText('Texten är uppdelad på 3 talare. Ge dem namn under Talare.').waitFor();
+   await page.getByText('Texten är uppdelad på 3 talare. 3 av dem säger sitt namn – se förslagen under Talare.').waitFor();
    assert.equal(await page.getByLabel('Namn på Talare 3').inputValue(),'Talare 3');
    assert.equal(await page.getByLabel('Namn på Talare 1').inputValue(),'Talare 1','new voices, fresh names');
    await page.waitForFunction(()=>JSON.stringify(fixture.jobs.at(-1).transcript.utterances.map(u=>u.speaker))==='["TALARE_1","TALARE_2","TALARE_3"]');
