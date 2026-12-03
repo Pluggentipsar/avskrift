@@ -1,5 +1,5 @@
-//! The transcript data model and its export formats (txt, srt, vtt). Word/.docx export goes through
-//! the reused `docio` module.
+//! The transcript data model and its export formats (txt, srt, vtt, json). Word/.docx export goes
+//! through the reused `docio` module.
 //!
 //! A transcript is a list of utterances. Each utterance has a time range, the recognised text, and
 //! (after diarisation) a speaker id like "TALARE_1". Speaker *labels* shown to the user are mapped
@@ -164,6 +164,86 @@ impl Transcript {
         out
     }
 
+    /// JSON for other programs, described in docs/JSON-FORMAT.md: one entry per utterance with its
+    /// times, speaker id and name, text and (unless `texts` masks the text) word times. Times are
+    /// rounded to milliseconds. Fields may be added; a change to existing ones bumps `version`.
+    pub fn to_json(&self, texts: Option<&[String]>, labels: &BTreeMap<String, String>) -> String {
+        #[derive(Serialize)]
+        struct Export<'a> {
+            format: &'static str,
+            version: u32,
+            language: &'a str,
+            model: &'a str,
+            diarized: bool,
+            /// True when the text is the de-identified version (and word times are left out).
+            masked: bool,
+            speakers: Vec<Speaker<'a>>,
+            utterances: Vec<Entry<'a>>,
+        }
+        #[derive(Serialize)]
+        struct Speaker<'a> {
+            id: &'a str,
+            name: &'a str,
+        }
+        #[derive(Serialize)]
+        struct Entry<'a> {
+            start: f64,
+            end: f64,
+            speaker: Option<&'a str>,
+            name: Option<&'a str>,
+            text: &'a str,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            words: Vec<Word>,
+        }
+        let ms = |t: f64| (t * 1000.0).round() / 1000.0;
+        fn display<'b>(labels: &'b BTreeMap<String, String>, id: &'b str) -> &'b str {
+            labels.get(id).map_or(id, String::as_str)
+        }
+        let export = Export {
+            format: "avskrift-transkript",
+            version: 1,
+            language: &self.language,
+            model: &self.model,
+            diarized: self.diarized,
+            masked: texts.is_some(),
+            speakers: self.speakers_ref().into_iter().map(|id| Speaker { id, name: display(labels, id) }).collect(),
+            utterances: self
+                .utterances
+                .iter()
+                .enumerate()
+                .map(|(i, u)| Entry {
+                    start: ms(u.start),
+                    end: ms(u.end),
+                    speaker: u.speaker.as_deref(),
+                    name: u.speaker.as_deref().map(|id| display(labels, id)),
+                    text: texts.and_then(|t| t.get(i)).map_or(u.text.as_str(), String::as_str),
+                    words: if texts.is_some() {
+                        Vec::new()
+                    } else {
+                        u.words
+                            .iter()
+                            .map(|w| Word { start: ms(w.start), end: ms(w.end), text: w.text.clone() })
+                            .collect()
+                    },
+                })
+                .collect(),
+        };
+        serde_json::to_string_pretty(&export).unwrap_or_default()
+            + "
+"
+    }
+
+    /// Distinct speaker ids in first-appearance order, borrowed.
+    fn speakers_ref(&self) -> Vec<&str> {
+        let mut seen: Vec<&str> = Vec::new();
+        for s in self.utterances.iter().filter_map(|u| u.speaker.as_deref()) {
+            if !seen.contains(&s) {
+                seen.push(s);
+            }
+        }
+        seen
+    }
+
     /// Paragraphs for .docx export: one "Name: text" line per utterance.
     pub fn to_docx_paragraphs(&self, texts: Option<&[String]>, labels: &BTreeMap<String, String>) -> Vec<String> {
         self.utterances
@@ -262,6 +342,40 @@ mod tests {
         let t = sample().to_text(None, &BTreeMap::new());
         assert!(t.contains("TALARE_1: Hej."));
         assert!(t.contains("TALARE_2: Hejsan."));
+    }
+
+    #[test]
+    fn json_export_for_other_programs() {
+        let mut t = sample();
+        t.utterances[0].end = 2.5000001;
+        t.utterances[0].words = vec![Word { start: 0.1234567, end: 0.5, text: "Hej.".into() }];
+        let labels = BTreeMap::from([("TALARE_1".to_string(), "Kim".to_string())]);
+        let v: serde_json::Value = serde_json::from_str(&t.to_json(None, &labels)).unwrap();
+        assert_eq!(v["format"], "avskrift-transkript");
+        assert_eq!(v["version"], 1);
+        assert_eq!(v["masked"], false);
+        assert_eq!(
+            v["speakers"],
+            serde_json::json!([{"id": "TALARE_1", "name": "Kim"}, {"id": "TALARE_2", "name": "TALARE_2"}])
+        );
+        let first = &v["utterances"][0];
+        assert_eq!(
+            (first["start"].as_f64(), first["end"].as_f64()),
+            (Some(0.0), Some(2.5)),
+            "times in whole milliseconds"
+        );
+        assert_eq!(
+            (first["speaker"].as_str(), first["name"].as_str(), first["text"].as_str()),
+            (Some("TALARE_1"), Some("Kim"), Some("Hej."))
+        );
+        assert_eq!(first["words"][0]["start"].as_f64(), Some(0.123));
+        assert!(v["utterances"][1].get("words").is_none(), "no empty word lists");
+
+        let masked = vec!["[NAMN].".to_string(), "Hejsan.".to_string()];
+        let v: serde_json::Value = serde_json::from_str(&t.to_json(Some(&masked), &labels)).unwrap();
+        assert_eq!(v["masked"], true);
+        assert_eq!(v["utterances"][0]["text"], "[NAMN].");
+        assert!(v["utterances"][0].get("words").is_none(), "word times would show the masked words");
     }
 
     #[test]

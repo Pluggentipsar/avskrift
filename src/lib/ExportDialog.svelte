@@ -19,7 +19,7 @@
   let notice = $state('');
   let request = 0;
   const selected = $derived(choices.find(c => c.id === source) ?? choices[0]);
-  const formatNames: Record<string,string> = {txt:'Text (.txt)',docx:'Word (.docx)',srt:'Undertext (.srt)',vtt:'Undertext (.vtt)','vtt-words':'Undertext per ord (.vtt)'};
+  const formatNames: Record<string,string> = {txt:'Text (.txt)',docx:'Word (.docx)',srt:'Undertext (.srt)',vtt:'Undertext (.vtt)','vtt-words':'Undertext per ord (.vtt)',json:'JSON för andra program (.json)'};
   async function refresh() {
     const token = ++request;
     if (!selected.formats.includes(format)) format = selected.formats[0];

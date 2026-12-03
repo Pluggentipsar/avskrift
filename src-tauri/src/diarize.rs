@@ -38,17 +38,18 @@ const MIN_DURATION_OFF: f32 = 0.5;
 /// A (chunk, local speaker) pair needs this many active frames to get an embedding.
 const MIN_FRAMES: usize = 10;
 
-/// Threads for the segmentation and embedding models: half the cores, at most 4, so diarising a long
-/// meeting takes minutes rather than a quarter of an hour without starving the rest of the app.
+/// Threads for diarisation: half the cores, so the rest of the app (and a meeting being recorded)
+/// keeps running smoothly, and at most 12, past which it hardly gets faster. Used to be at most 4;
+/// on a 20-core i7 265KF, 10 threads compare voices 1.8 times as fast (`embedding_layouts`).
 fn threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 4))
+    std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 12))
 }
 
 /// Share of the progress bar for finding speech (segmentation); comparing voices (embeddings) gets the
 /// rest up to [`EMBED_END`], and grouping them the last percent. Measured on a 14 min recording with
-/// 4 threads (`long_audio_repeated`): finding speech 17 % of the time, comparing voices 83 %, grouping
-/// well under 1 % (it grows with the square of the length, so it gets a little room).
-const SEGMENT_SHARE: i32 = 17;
+/// 10 threads (`long_audio_repeated`, 56 s): finding speech 27 % of the time, comparing voices 73 %,
+/// grouping well under 1 % (it grows with the square of the length, so it gets a little room).
+const SEGMENT_SHARE: i32 = 27;
 const EMBED_END: i32 = 99;
 
 /// Overall progress 0–100, passed on only when the whole percent changes.
@@ -101,6 +102,35 @@ pub fn diarize(
     progress: &dyn Fn(&str),
     percent: &dyn Fn(i32),
 ) -> Result<Vec<SpeakerTurn>> {
+    analyze(segmentation_model, embedding_model, samples, progress, percent)?.turns(num_speakers)
+}
+
+/// What diarisation learns about a recording before it is told how many speakers there are: where
+/// each window's local speakers talk, which of them got a voice print, and in what order those voice
+/// prints merge (the complete-linkage dendrogram). Any speaker count can then be cut from it in
+/// milliseconds, without the audio. It holds no audio and no voice prints, only speech activity and
+/// merge order, so it can be kept on disk ([`cache`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Voices {
+    meta: Meta,
+    /// Per window: frames × local speakers.
+    labels: Vec<Grid>,
+    /// The (window, local speaker) pairs that got a voice print, in order.
+    pairs: Vec<(usize, usize)>,
+    /// `pairs.len() - 1` merges `(a, b, height)` between pair indices, lowest first.
+    merges: Vec<(usize, usize, f32)>,
+    /// Length of the audio in samples.
+    samples: usize,
+}
+
+/// Find speech and compare voices in 16 kHz mono `samples`: the slow part of diarisation.
+pub fn analyze(
+    segmentation_model: &Path,
+    embedding_model: &Path,
+    samples: &[f32],
+    progress: &dyn Fn(&str),
+    percent: &dyn Fn(i32),
+) -> Result<Voices> {
     for (p, what) in [(segmentation_model, "segmenterings"), (embedding_model, "embedding")] {
         if !p.exists() {
             return Err(anyhow!("diariserings-{what}modellen saknas: {}", p.display()));
@@ -111,19 +141,18 @@ pub fn diarize(
     progress("Förbereder talaruppdelningen…");
     let pct = Percent::new(percent);
     let mut segmenter = Segmenter::load(segmentation_model)?;
-    let mut embedder = Embedder::load(embedding_model)?;
 
     progress("Identifierar talare: hittar tal i ljudet…");
     let labels = segmenter.run(samples, &mut |done, total| {
         pct.step(0, SEGMENT_SHARE, done, total);
     })?;
     let meta = segmenter.meta;
-    let turns = if labels.len() == 1 {
+    drop(segmenter);
+    let voices = if labels.len() == 1 {
         // One window: the segmentation model's local speakers are the answer, no clustering.
-        segments(&labels[0])
+        Voices { meta, labels, pairs: Vec::new(), merges: Vec::new(), samples: samples.len() }
     } else {
-        let per_frame = speakers_per_frame(&meta, &labels);
-        if per_frame.iter().all(|&k| k == 0) {
+        if speakers_per_frame(&meta, &labels).iter().all(|&k| k == 0) {
             return Err(anyhow!("diariseringen hittade inga talare"));
         }
         let todo = chunk_speaker_ranges(&meta, &labels);
@@ -136,49 +165,58 @@ pub fn diarize(
             ))
         };
         compare(0);
-        let mut pairs = Vec::new();
-        let mut embeddings = Vec::new();
-        for (i, (pair, ranges)) in todo.into_iter().enumerate() {
-            crate::work::check()?;
-            if let Some(e) = embedder.compute(samples, &ranges, meta.sample_rate)? {
-                pairs.push(pair);
-                embeddings.push(e);
+        let embedded = embed_all(embedding_model, samples, &todo, meta.sample_rate, &mut |done| {
+            if pct.step(SEGMENT_SHARE, EMBED_END, done, total) {
+                compare(done);
             }
-            if pct.step(SEGMENT_SHARE, EMBED_END, i + 1, total) {
-                compare(i + 1);
-            }
-        }
+        })?;
+        let (pairs, embeddings): (Vec<_>, Vec<_>) =
+            todo.into_iter().zip(embedded).filter_map(|((pair, _), e)| Some((pair, e?))).unzip();
         if embeddings.is_empty() {
             return Err(anyhow!("diariseringen hittade inga talare"));
         }
         crate::work::check()?;
         progress("Identifierar talare: grupperar rösterna…");
-        let clusters = cluster(embeddings, num_speakers.unwrap_or(AUTO_SPEAKERS));
-        let count = speaker_count(&meta, &labels, &pairs, &clusters, samples.len());
-        segments(&finalize(&count, &per_frame))
+        let merges = linkage(embeddings);
+        Voices { meta, labels, pairs, merges, samples: samples.len() }
     };
     pct.step(0, 100, 1, 1);
+    Ok(voices)
+}
 
-    crate::work::check()?;
-    let scale = meta.receptive_field_shift as f32 / meta.sample_rate as f32;
-    let offset = (0.5 * meta.receptive_field_size as f64 / meta.sample_rate as f64) as f32;
-    let mut turns: Vec<SpeakerTurn> = turns
-        .into_iter()
-        .map(|(start, end, speaker)| {
-            let (start, end) = (start as f32 * scale + offset, end as f32 * scale + offset);
-            (start, end, speaker)
-        })
-        .collect::<Vec<_>>()
-        .chunk_by(|a, b| a.2 == b.2)
-        .flat_map(merge_gaps)
-        .filter(|&(s, e, _)| e - s > MIN_DURATION_ON)
-        .map(|(s, e, speaker)| SpeakerTurn { start: s as f64, end: e as f64, speaker })
-        .collect();
-    if turns.is_empty() {
-        return Err(anyhow!("diariseringen hittade inga talare"));
+impl Voices {
+    /// Speaker turns for `num_speakers` speakers (`None`: [`AUTO_SPEAKERS`]).
+    pub fn turns(&self, num_speakers: Option<usize>) -> Result<Vec<SpeakerTurn>> {
+        crate::work::check()?;
+        let meta = &self.meta;
+        let frames = if self.labels.len() == 1 {
+            segments(&self.labels[0])
+        } else {
+            let per_frame = speakers_per_frame(meta, &self.labels);
+            let clusters = cut(self.pairs.len(), &self.merges, num_speakers.unwrap_or(AUTO_SPEAKERS));
+            let count = speaker_count(meta, &self.labels, &self.pairs, &clusters, self.samples);
+            segments(&finalize(&count, &per_frame))
+        };
+        let scale = meta.receptive_field_shift as f32 / meta.sample_rate as f32;
+        let offset = (0.5 * meta.receptive_field_size as f64 / meta.sample_rate as f64) as f32;
+        let mut turns: Vec<SpeakerTurn> = frames
+            .into_iter()
+            .map(|(start, end, speaker)| {
+                let (start, end) = (start as f32 * scale + offset, end as f32 * scale + offset);
+                (start, end, speaker)
+            })
+            .collect::<Vec<_>>()
+            .chunk_by(|a, b| a.2 == b.2)
+            .flat_map(merge_gaps)
+            .filter(|&(s, e, _)| e - s > MIN_DURATION_ON)
+            .map(|(s, e, speaker)| SpeakerTurn { start: s as f64, end: e as f64, speaker })
+            .collect();
+        if turns.is_empty() {
+            return Err(anyhow!("diariseringen hittade inga talare"));
+        }
+        turns.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+        Ok(turns)
     }
-    turns.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
-    Ok(turns)
 }
 
 /// Row-major 0/1 matrix, `rows` frames × `cols` speakers.
@@ -202,7 +240,7 @@ impl Grid {
 }
 
 /// The segmentation model's custom metadata (as read by sherpa-onnx).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Meta {
     sample_rate: i32,
     window_size: usize,
@@ -378,19 +416,101 @@ fn chunk_speaker_ranges(meta: &Meta, labels: &[Grid]) -> Vec<SpeakerRanges> {
     out
 }
 
-/// sherpa-onnx's speaker-embedding extractor (same model, threads and provider as its diarizer).
+/// Extractors for the voice comparisons and threads for each: two sharing [`threads`] when there are
+/// four or more. Measured on 300 comparisons (`embedding_layouts`): what counts is the total number
+/// of threads, and two extractors do a little better than one (2×5 in 9.4 s, 1×8 in 10.7 s, 1×4 in
+/// 16.8 s). Many single-threaded extractors do worse (8×1 in 15.1 s): they compete for the cache.
+/// Every layout gives the same voice prints, bit for bit.
+fn embed_layout() -> (usize, usize) {
+    let n = threads();
+    if n >= 4 {
+        (2, n / 2)
+    } else {
+        (1, n)
+    }
+}
+
+/// A voice print for each `todo` pair, in order (`None` when it got none), computed in parallel by
+/// the extractors of [`embed_layout`]. `done(n)` after each of them, on this thread, which also checks for a
+/// cancel or pause: a paused job stops the workers within a few comparisons, since they can only
+/// run a little ahead of what this thread has taken in.
+fn embed_all(
+    model: &Path,
+    samples: &[f32],
+    todo: &[SpeakerRanges],
+    sample_rate: i32,
+    done: &mut dyn FnMut(usize),
+) -> Result<Vec<Option<Vec<f32>>>> {
+    let (workers, threads) = embed_layout();
+    embed_with(model, samples, todo, sample_rate, workers, threads, done)
+}
+
+fn embed_with(
+    model: &Path,
+    samples: &[f32],
+    todo: &[SpeakerRanges],
+    sample_rate: i32,
+    workers: usize,
+    threads: usize,
+    done: &mut dyn FnMut(usize),
+) -> Result<Vec<Option<Vec<f32>>>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let workers = workers.min(todo.len()).max(1);
+    // Loaded here, one after the other, so a model that fails to load fails before anything starts.
+    let embedders = (0..workers).map(|_| Embedder::load(model, threads)).collect::<Result<Vec<_>>>()?;
+    let next = AtomicUsize::new(0);
+    let mut out: Vec<Option<Vec<f32>>> = vec![None; todo.len()];
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Result<Option<Vec<f32>>>)>(workers * 2);
+        for mut embedder in embedders {
+            let (tx, next) = (tx.clone(), &next);
+            scope.spawn(move || loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some((_, ranges)) = todo.get(i) else { break };
+                // A closed channel means the job stopped: leave the rest.
+                if tx.send((i, embedder.compute(samples, ranges, sample_rate))).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(tx);
+        let mut received = 0;
+        let result = loop {
+            let Ok((i, embedding)) = rx.recv() else { break Ok(()) };
+            match embedding.and_then(|e| {
+                out[i] = e;
+                received += 1;
+                done(received);
+                crate::work::check()
+            }) {
+                Ok(()) => {}
+                Err(e) => break Err(e),
+            }
+        };
+        // Dropping the receiver makes every waiting worker give up, so the scope can end.
+        drop(rx);
+        result
+    })?;
+    Ok(out)
+}
+
+/// sherpa-onnx's speaker-embedding extractor (same model and provider as its diarizer).
 struct Embedder {
     ptr: *const sys::SherpaOnnxSpeakerEmbeddingExtractor,
     dim: usize,
 }
 
+// SAFETY: the extractor is a heap object holding an ONNX Runtime session, which may be used from any
+// thread; each `Embedder` is owned and used by one thread at a time.
+unsafe impl Send for Embedder {}
+
 impl Embedder {
-    fn load(model: &Path) -> Result<Self> {
+    fn load(model: &Path, threads: usize) -> Result<Self> {
         let model = std::ffi::CString::new(model.to_str().ok_or_else(|| anyhow!("ogiltig sökväg"))?)?;
         let provider = std::ffi::CString::new("cpu")?;
         let config = sys::SherpaOnnxSpeakerEmbeddingExtractorConfig {
             model: model.as_ptr(),
-            num_threads: threads() as i32,
+            num_threads: threads as i32,
             debug: 0,
             provider: provider.as_ptr(),
         };
@@ -444,12 +564,12 @@ impl Drop for Embedder {
     }
 }
 
-/// Complete-linkage agglomerative clustering on cosine distance into `k` clusters (fewer only when
-/// there are fewer embeddings). Labels are numbered by first appearance.
-fn cluster(mut embeddings: Vec<Vec<f32>>, k: usize) -> Vec<usize> {
+/// The complete-linkage dendrogram of `embeddings` on cosine distance: `n - 1` merges between
+/// embedding indices, lowest first. Cutting it at any count is then [`cut`].
+fn linkage(mut embeddings: Vec<Vec<f32>>) -> Vec<(usize, usize, f32)> {
     let n = embeddings.len();
     if n <= 1 {
-        return vec![0; n];
+        return Vec::new();
     }
     for e in &mut embeddings {
         let norm2: f32 = e.iter().map(|x| x * x).sum();
@@ -468,6 +588,15 @@ fn cluster(mut embeddings: Vec<Vec<f32>>, k: usize) -> Vec<usize> {
     drop(embeddings);
     let mut merges = complete_linkage(n, dist);
     merges.sort_by(|a, b| a.2.total_cmp(&b.2));
+    merges
+}
+
+/// Cluster labels for `n` observations cut from `merges` (lowest first) into `k` clusters (fewer
+/// only when there are fewer observations). Labels are numbered by first appearance.
+fn cut(n: usize, merges: &[(usize, usize, f32)], k: usize) -> Vec<usize> {
+    if n <= 1 {
+        return vec![0; n];
+    }
     let steps = n - k.clamp(1, n);
     let mut parent: Vec<usize> = (0..n).collect();
     fn root(p: &mut [usize], mut x: usize) -> usize {
@@ -489,6 +618,13 @@ fn cluster(mut embeddings: Vec<Vec<f32>>, k: usize) -> Vec<usize> {
             *label_of.entry(r).or_insert(next)
         })
         .collect()
+}
+
+/// Complete-linkage agglomerative clustering on cosine distance into `k` clusters.
+#[cfg(test)]
+fn cluster(embeddings: Vec<Vec<f32>>, k: usize) -> Vec<usize> {
+    let n = embeddings.len();
+    cut(n, &linkage(embeddings), k)
 }
 
 /// Nearest-neighbour-chain complete linkage (as fastcluster's `NN_chain_core`). `dist` is the
@@ -628,12 +764,272 @@ fn merge_gaps(turns: &[(f32, f32, usize)]) -> Vec<(f32, f32, usize)> {
     out
 }
 
+/// [`Voices`] kept on disk, so a new speaker count for a recording that was diarised before takes
+/// seconds, also after a restart. Keyed by the recording (path, size, time of change) and the two
+/// models; the [`KEEP`](cache::KEEP) most recently used are kept, a few megabytes each for two hours.
+/// Holds no audio, text or voice prints: only when speech is heard and in which order voices merge.
+pub mod cache {
+    use super::{Grid, Meta, Voices};
+    use anyhow::{anyhow, ensure, Result};
+    use std::path::{Path, PathBuf};
+    use std::time::SystemTime;
+
+    pub const KEEP: usize = 12;
+    const MAGIC: &[u8; 8] = b"AVSKVOX1";
+
+    /// What the voices were computed from; `None` when a file is missing.
+    fn key(audio: &Path, models: [&Path; 2]) -> Option<String> {
+        let stamp = |p: &Path| -> Option<String> {
+            let m = std::fs::metadata(p).ok()?;
+            let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+            Some(format!("{}|{}|{t}", p.display(), m.len()))
+        };
+        Some([stamp(audio)?, stamp(models[0])?, stamp(models[1])?].join("\n"))
+    }
+
+    fn file(dir: &Path, key: &str) -> PathBuf {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        dir.join(format!("{:016x}.voices", h.finish()))
+    }
+
+    /// The voices of `audio`, if they were stored and neither it nor the models changed since.
+    pub fn load(dir: &Path, audio: &Path, models: [&Path; 2]) -> Option<Voices> {
+        let key = key(audio, models)?;
+        let path = file(dir, &key);
+        let voices = from_bytes(&std::fs::read(&path).ok()?, &key).ok()?;
+        // Recently used: pruned last.
+        let _ = std::fs::File::options().write(true).open(&path).and_then(|f| f.set_modified(SystemTime::now()));
+        Some(voices)
+    }
+
+    /// Keep `voices` for `audio`. Best effort: a failure only means the next new count is slower.
+    pub fn store(dir: &Path, audio: &Path, models: [&Path; 2], voices: &Voices) {
+        let Some(key) = key(audio, models) else { return };
+        let path = file(dir, &key);
+        let tmp = path.with_extension("tmp");
+        let saved = std::fs::create_dir_all(dir)
+            .and_then(|_| std::fs::write(&tmp, to_bytes(voices, &key)))
+            .and_then(|_| std::fs::rename(&tmp, &path));
+        if let Err(e) = saved {
+            eprintln!("AVskrift: talarunderlaget sparades inte ({e})");
+            let _ = std::fs::remove_file(&tmp);
+        }
+        prune(dir, KEEP);
+    }
+
+    fn prune(dir: &Path, keep: usize) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut files: Vec<(SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "voices"))
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .collect();
+        files.sort_by_key(|f| std::cmp::Reverse(f.0));
+        for (_, p) in files.into_iter().skip(keep) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    fn put(b: &mut Vec<u8>, n: usize) {
+        b.extend_from_slice(&(n as u32).to_le_bytes());
+    }
+
+    fn to_bytes(v: &Voices, key: &str) -> Vec<u8> {
+        let mut b = MAGIC.to_vec();
+        put(&mut b, key.len());
+        b.extend_from_slice(key.as_bytes());
+        let m = &v.meta;
+        b.extend_from_slice(&m.sample_rate.to_le_bytes());
+        b.extend_from_slice(&m.receptive_field_size.to_le_bytes());
+        for n in [m.window_size, m.window_shift, m.receptive_field_shift, m.num_speakers] {
+            put(&mut b, n);
+        }
+        b.extend_from_slice(&(v.samples as u64).to_le_bytes());
+        put(&mut b, v.labels.len());
+        for g in &v.labels {
+            put(&mut b, g.rows);
+            put(&mut b, g.cols);
+            // Activity is 0 or 1: eight cells to a byte.
+            let mut bits = vec![0u8; g.data.len().div_ceil(8)];
+            for (i, &x) in g.data.iter().enumerate() {
+                bits[i / 8] |= (x & 1) << (i % 8);
+            }
+            b.extend_from_slice(&bits);
+        }
+        put(&mut b, v.pairs.len());
+        for &(c, s) in &v.pairs {
+            put(&mut b, c);
+            put(&mut b, s);
+        }
+        put(&mut b, v.merges.len());
+        for &(a, c, h) in &v.merges {
+            put(&mut b, a);
+            put(&mut b, c);
+            b.extend_from_slice(&h.to_le_bytes());
+        }
+        b
+    }
+
+    struct Reader<'a>(&'a [u8]);
+
+    impl Reader<'_> {
+        fn take(&mut self, n: usize) -> Result<&[u8]> {
+            ensure!(self.0.len() >= n, "talarunderlaget är ofullständigt");
+            let (head, rest) = self.0.split_at(n);
+            self.0 = rest;
+            Ok(head)
+        }
+        fn u32(&mut self) -> Result<usize> {
+            Ok(u32::from_le_bytes(self.take(4)?.try_into()?) as usize)
+        }
+        fn i32(&mut self) -> Result<i32> {
+            Ok(i32::from_le_bytes(self.take(4)?.try_into()?))
+        }
+    }
+
+    /// Read what [`to_bytes`] wrote for `key`, checking everything `Voices::turns` relies on.
+    fn from_bytes(bytes: &[u8], key: &str) -> Result<Voices> {
+        let bad = || anyhow!("ogiltigt talarunderlag");
+        let mut r = Reader(bytes);
+        ensure!(r.take(8)? == MAGIC, "okänt talarunderlag");
+        let len = r.u32()?;
+        ensure!(r.take(len)? == key.as_bytes(), "talarunderlaget gäller en annan inspelning");
+        let (sample_rate, receptive_field_size) = (r.i32()?, r.i32()?);
+        let meta = Meta {
+            sample_rate,
+            receptive_field_size,
+            window_size: r.u32()?,
+            window_shift: r.u32()?,
+            receptive_field_shift: r.u32()?,
+            num_speakers: r.u32()?,
+        };
+        if meta.sample_rate <= 0 || meta.window_size == 0 || meta.window_shift == 0 || meta.receptive_field_shift == 0 {
+            return Err(bad());
+        }
+        let samples = u64::from_le_bytes(r.take(8)?.try_into()?) as usize;
+        let windows = r.u32()?;
+        if windows == 0 || windows > bytes.len() {
+            return Err(bad());
+        }
+        let mut labels = Vec::with_capacity(windows);
+        for _ in 0..windows {
+            let (rows, cols) = (r.u32()?, r.u32()?);
+            let cells = rows.checked_mul(cols).filter(|&c| c > 0 && c <= 8 * bytes.len()).ok_or_else(bad)?;
+            let bits = r.take(cells.div_ceil(8))?;
+            let data = (0..cells).map(|i| (bits[i / 8] >> (i % 8)) & 1).collect();
+            labels.push(Grid { rows, cols, data });
+        }
+        let n = r.u32()?;
+        if n > bytes.len() {
+            return Err(bad());
+        }
+        let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(n);
+        for _ in 0..n {
+            let (c, s) = (r.u32()?, r.u32()?);
+            // In window order, as `speaker_count` walks them.
+            let fits = labels.get(c).is_some_and(|g| s < g.cols) && pairs.last().is_none_or(|&(p, _)| p <= c);
+            if !fits {
+                return Err(bad());
+            }
+            pairs.push((c, s));
+        }
+        let m = r.u32()?;
+        if m != n.saturating_sub(1) {
+            return Err(bad());
+        }
+        let mut merges = Vec::with_capacity(m);
+        for _ in 0..m {
+            let (a, c) = (r.u32()?, r.u32()?);
+            let h = f32::from_le_bytes(r.take(4)?.try_into()?);
+            if a >= n || c >= n {
+                return Err(bad());
+            }
+            merges.push((a, c, h));
+        }
+        if !r.0.is_empty() {
+            return Err(bad());
+        }
+        Ok(Voices { meta, labels, pairs, merges, samples })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::tests::{overlapping_windows, META};
+        use super::super::{chunk_speaker_ranges, linkage, SpeakerTurn};
+        use super::*;
+
+        fn voices() -> Voices {
+            let labels = overlapping_windows(12);
+            let pairs: Vec<(usize, usize)> = chunk_speaker_ranges(&META, &labels).into_iter().map(|(p, _)| p).collect();
+            // Voice prints: local speaker 0 points one way, 1 another.
+            let embeddings = pairs.iter().map(|&(c, s)| vec![1.0 - s as f32, s as f32, c as f32 * 0.001]).collect();
+            let merges = linkage(embeddings);
+            Voices { meta: META, labels, pairs, merges, samples: META.window_size + 11 * META.window_shift + 5000 }
+        }
+
+        fn spans(turns: &[SpeakerTurn]) -> Vec<(f64, f64, usize)> {
+            turns.iter().map(|t| (t.start, t.end, t.speaker)).collect()
+        }
+
+        #[test]
+        fn stored_voices_give_the_same_speakers_for_every_count() {
+            let v = voices();
+            let bytes = to_bytes(&v, "inspelning");
+            let back = from_bytes(&bytes, "inspelning").unwrap();
+            assert_eq!(back, v);
+            for k in [None, Some(1), Some(2), Some(9)] {
+                assert_eq!(spans(&v.turns(k).unwrap()), spans(&back.turns(k).unwrap()), "{k:?}");
+            }
+            assert_eq!(v.turns(Some(2)).unwrap().iter().map(|t| t.speaker).max(), Some(1), "two voices split in two");
+            assert!(bytes.len() < 12 * 589 * 3 / 4, "activity is packed into bits ({} bytes)", bytes.len());
+        }
+
+        #[test]
+        fn voices_for_another_recording_or_a_damaged_file_are_not_used() {
+            let bytes = to_bytes(&voices(), "inspelning");
+            assert!(from_bytes(&bytes, "en annan").is_err());
+            for cut in [0, 7, 40, bytes.len() / 2, bytes.len() - 1] {
+                assert!(from_bytes(&bytes[..cut], "inspelning").is_err(), "cut at {cut}");
+            }
+            let mut longer = bytes.clone();
+            longer.push(0);
+            assert!(from_bytes(&longer, "inspelning").is_err());
+        }
+
+        #[test]
+        fn the_cache_follows_the_recording_and_keeps_the_newest() {
+            let dir = std::env::temp_dir().join(format!("avskrift-voices-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (audio, seg, emb) = (dir.join("a.wav"), dir.join("seg.onnx"), dir.join("emb.onnx"));
+            for p in [&audio, &seg, &emb] {
+                std::fs::write(p, b"x").unwrap();
+            }
+            let store_dir = dir.join("voices");
+            assert!(load(&store_dir, &audio, [&seg, &emb]).is_none());
+            store(&store_dir, &audio, [&seg, &emb], &voices());
+            assert_eq!(load(&store_dir, &audio, [&seg, &emb]), Some(voices()));
+            // A recording that changed is a different recording.
+            std::fs::write(&audio, b"longer").unwrap();
+            assert!(load(&store_dir, &audio, [&seg, &emb]).is_none());
+            for i in 0..3 {
+                std::fs::write(store_dir.join(format!("{i}.voices")), b"old").unwrap();
+            }
+            prune(&store_dir, 2);
+            assert_eq!(std::fs::read_dir(&store_dir).unwrap().count(), 2);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     // pyannote segmentation-3.0 as exported for sherpa-onnx.
-    const META: Meta = Meta {
+    pub(super) const META: Meta = Meta {
         sample_rate: 16000,
         window_size: 160000,
         window_shift: 16000,
@@ -644,7 +1040,7 @@ mod tests {
 
     /// Windows where local speakers 0 and 1 overlap for a stretch, as in real conversation: speaker 0
     /// talks in global frames 0..300 + 59·chunks/2, speaker 1 from 250 + 59·chunks/2 on.
-    fn overlapping_windows(chunks: usize) -> Vec<Grid> {
+    pub(super) fn overlapping_windows(chunks: usize) -> Vec<Grid> {
         let (_, start) = frame_layout(&META, chunks);
         let middle = start(chunks / 2);
         (0..chunks)
@@ -777,7 +1173,16 @@ mod tests {
         let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/diarization");
         let (seg, emb) = (resources.join("segmentation.onnx"), resources.join("embedding.onnx"));
         let runs: usize = std::env::var("AVSKRIFT_DIARIZE_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
-        for (i, speakers) in [Some(1), None, Some(2)].into_iter().cycle().take(runs.max(3)).enumerate() {
+        // AVSKRIFT_DIARIZE_SPEAKERS="2,0,9" picks the counts (0 = don't know); AVSKRIFT_DIARIZE_DUMP=<dir>
+        // writes each run's turns there, to compare two versions of the code.
+        let counts: Vec<Option<usize>> = std::env::var("AVSKRIFT_DIARIZE_SPEAKERS").map_or_else(
+            |_| vec![Some(1), None, Some(2)],
+            |v| v.split(',').map(|n| n.trim().parse().ok().filter(|&n| n > 0)).collect(),
+        );
+        let dump = std::env::var("AVSKRIFT_DIARIZE_DUMP").ok().map(std::path::PathBuf::from);
+        let spans = |turns: &[SpeakerTurn]| turns.iter().map(|t| (t.start, t.end, t.speaker)).collect::<Vec<_>>();
+        let mut seen = std::collections::HashMap::new();
+        for (i, speakers) in counts.iter().copied().cycle().take(runs.max(counts.len())).enumerate() {
             let t = std::time::Instant::now();
             // Time per stage (the text before ':' / ','), to check the progress bar's shares.
             let stage = std::cell::RefCell::new(String::new());
@@ -796,8 +1201,70 @@ mod tests {
             assert!(percents.windows(2).all(|w| w[0] < w[1]), "progress only moves forward");
             let max = turns.iter().map(|t| t.speaker).max().unwrap();
             println!("run {i}: {speakers:?} -> {} turns, {} speakers, {:.1?}", turns.len(), max + 1, t.elapsed());
+            if let Some(dir) = &dump {
+                std::fs::create_dir_all(dir).unwrap();
+                let lines: String =
+                    turns.iter().map(|t| format!("{:.3} {:.3} {}\n", t.start, t.end, t.speaker)).collect();
+                std::fs::write(dir.join(format!("turns-{}.txt", speakers.unwrap_or(0))), lines).unwrap();
+            }
             assert!(turns.iter().all(|t| t.start < t.end && t.end <= audio.duration_s + 1.0));
             assert!(max < speakers.unwrap_or(AUTO_SPEAKERS));
+            if let Some(before) = seen.insert(speakers, spans(&turns)) {
+                assert_eq!(before, spans(&turns), "the same count gives the same speakers every time");
+            }
+        }
+
+        // One analysis, kept on disk and read back, gives every count the speakers a full run gives.
+        let t = std::time::Instant::now();
+        let voices = analyze(&seg, &emb, &audio.samples, &|_| {}, &|_| {}).unwrap();
+        let store = std::env::temp_dir().join(format!("avskrift-voices-long-{}", std::process::id()));
+        cache::store(&store, &wav, [&seg, &emb], &voices);
+        println!(
+            "analysed once in {:.1?}, {} bytes kept",
+            t.elapsed(),
+            std::fs::read_dir(&store).unwrap().flatten().map(|e| e.metadata().unwrap().len()).sum::<u64>()
+        );
+        let t = std::time::Instant::now();
+        let kept = cache::load(&store, &wav, [&seg, &emb]).expect("stored voices are found again");
+        for (speakers, turns) in &seen {
+            assert_eq!(&spans(&kept.turns(*speakers).unwrap()), turns, "{speakers:?}");
+        }
+        println!("{} counts from the kept voices in {:.1?}", seen.len(), t.elapsed());
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    /// Time the voice comparisons alone for several `workers x threads` layouts, on the first
+    /// `AVSKRIFT_DIARIZE_BENCH_PAIRS` (default 1500) of a real recording, and check that they all give
+    /// the same voice prints as one extractor on 4 threads (the old way).
+    /// `AVSKRIFT_DIARIZE_BENCH="8x1,4x2,16x1"`.
+    #[test]
+    #[ignore]
+    fn embedding_layouts() {
+        let wav = std::path::PathBuf::from(std::env::var("AVSKRIFT_DIARIZE_TEST_AUDIO").unwrap());
+        let audio = crate::audio::load(&wav).unwrap();
+        let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/diarization");
+        let (seg, emb) = (resources.join("segmentation.onnx"), resources.join("embedding.onnx"));
+        let mut segmenter = Segmenter::load(&seg).unwrap();
+        let labels = segmenter.run(&audio.samples, &mut |_, _| {}).unwrap();
+        let mut todo = chunk_speaker_ranges(&segmenter.meta, &labels);
+        let n: usize = std::env::var("AVSKRIFT_DIARIZE_BENCH_PAIRS").ok().and_then(|v| v.parse().ok()).unwrap_or(1500);
+        todo.truncate(n);
+        let layouts = std::env::var("AVSKRIFT_DIARIZE_BENCH").unwrap_or_else(|_| "1x4,8x1".into());
+        let rate = segmenter.meta.sample_rate;
+        let t = std::time::Instant::now();
+        let reference = embed_with(&emb, &audio.samples, &todo, rate, 1, 4, &mut |_| {}).unwrap();
+        println!("1x4 (old): {} pairs in {:.1?}", todo.len(), t.elapsed());
+        for layout in layouts.split(',') {
+            let (w, th) = layout.split_once('x').unwrap();
+            let (w, th): (usize, usize) = (w.trim().parse().unwrap(), th.trim().parse().unwrap());
+            let t = std::time::Instant::now();
+            let got = embed_with(&emb, &audio.samples, &todo, rate, w, th, &mut |_| {}).unwrap();
+            let worst = got
+                .iter()
+                .zip(&reference)
+                .flat_map(|(a, b)| a.iter().flatten().zip(b.iter().flatten()).map(|(x, y)| (x - y).abs()))
+                .fold(0f32, f32::max);
+            println!("{w}x{th}: {:.1?}, largest difference from the old way {worst:e}", t.elapsed());
         }
     }
 }

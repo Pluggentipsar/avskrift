@@ -645,15 +645,8 @@ fn run_transcription(app: &AppHandle, args: TranscribeArgs) -> anyhow::Result<Tr
         let _ = app.emit("avskrift:percent", p);
     };
     let mut utterances = if args.diarize {
-        let turns = diarize::diarize(
-            &backend.paths.diar_segmentation,
-            &backend.paths.diar_embedding,
-            &audio.samples,
-            args.num_speakers,
-            &progress,
-            &percent,
-        )?;
-        align::with_speakers(raw, &turns)
+        let voices = analyze_voices(&backend, Path::new(&args.path), &audio.samples, &progress, &percent)?;
+        align::with_speakers(raw, &voices.turns(args.num_speakers)?)
     } else {
         align::without_speakers(raw)
     };
@@ -1197,19 +1190,20 @@ async fn separate_speakers(app: AppHandle, args: SeparateSpeakersArgs, work_id: 
 fn run_separate_speakers(app: &AppHandle, args: SeparateSpeakersArgs) -> anyhow::Result<Transcript> {
     let backend = app.state::<Backend>();
     let progress = |m: &str| emit(app, m);
-    progress("Läser ljudfil…");
-    let audio = audio::load(Path::new(&args.audio_path))
-        .map_err(|e| anyhow::anyhow!("Ljudfilen kunde inte läsas: {e}. Finns den kvar på samma plats?"))?;
-    let turns = diarize::diarize(
-        &backend.paths.diar_segmentation,
-        &backend.paths.diar_embedding,
-        &audio.samples,
-        args.num_speakers.filter(|&n| n > 0),
-        &progress,
-        &|p| {
-            let _ = app.emit("avskrift:percent", p);
-        },
-    )?;
+    let percent = |p: i32| {
+        let _ = app.emit("avskrift:percent", p);
+    };
+    let audio_path = Path::new(&args.audio_path);
+    let voices = match kept_voices(&backend, audio_path) {
+        Some(voices) => voices,
+        None => {
+            progress("Läser ljudfil…");
+            let audio = audio::load(audio_path)
+                .map_err(|e| anyhow::anyhow!("Ljudfilen kunde inte läsas: {e}. Finns den kvar på samma plats?"))?;
+            analyze_voices(&backend, audio_path, &audio.samples, &progress, &percent)?
+        }
+    };
+    let turns = voices.turns(args.num_speakers.filter(|&n| n > 0))?;
     let transcript = Transcript {
         utterances: align::resplit_speakers(args.transcript.utterances, &turns),
         diarized: true,
@@ -1234,18 +1228,39 @@ fn split_meeting_voices(
         return Ok(utterances);
     }
     let backend = app.state::<Backend>();
-    progress("Läser mötesljud…");
-    let audio = audio::load(Path::new(sys_wav))?;
-    progress("Identifierar mötesröster…");
-    let turns = diarize::diarize(
-        &backend.paths.diar_segmentation,
-        &backend.paths.diar_embedding,
-        &audio.samples,
-        num_speakers.filter(|&n| n > 0),
-        progress,
-        percent,
-    )?;
+    let sys_path = Path::new(sys_wav);
+    let voices = match kept_voices(&backend, sys_path) {
+        Some(voices) => voices,
+        None => {
+            progress("Läser mötesljud…");
+            let audio = audio::load(sys_path)?;
+            progress("Identifierar mötesröster…");
+            analyze_voices(&backend, sys_path, &audio.samples, progress, percent)?
+        }
+    };
+    let turns = voices.turns(num_speakers.filter(|&n| n > 0))?;
     Ok(align::split_meeting_speakers(utterances, &turns, "Mötet"))
+}
+
+/// Diarise a recording (`samples`, read from `audio_path`) and keep what it learned about the voices,
+/// so another speaker count for the same recording later takes seconds instead of minutes.
+fn analyze_voices(
+    backend: &Backend,
+    audio_path: &Path,
+    samples: &[f32],
+    progress: &dyn Fn(&str),
+    percent: &dyn Fn(i32),
+) -> anyhow::Result<diarize::Voices> {
+    let p = &backend.paths;
+    let voices = diarize::analyze(&p.diar_segmentation, &p.diar_embedding, samples, progress, percent)?;
+    diarize::cache::store(&p.voices_dir(), audio_path, [&p.diar_segmentation, &p.diar_embedding], &voices);
+    Ok(voices)
+}
+
+/// The voices of a recording diarised before, if it and the models are unchanged.
+fn kept_voices(backend: &Backend, audio_path: &Path) -> Option<diarize::Voices> {
+    let p = &backend.paths;
+    diarize::cache::load(&p.voices_dir(), audio_path, [&p.diar_segmentation, &p.diar_embedding])
 }
 
 /// Batch-transcribe a meeting's two source WAVs (mic = "Jag", system = "Mötet") with `model` and
@@ -1686,6 +1701,7 @@ fn preview_transcript(backend: State<Backend>, args: ExportArgs) -> Result<Strin
     let labels = &args.speaker_labels;
     Ok(match ext(Path::new(&args.path)).as_deref() {
         Some("srt") => transcript.to_srt(texts, labels),
+        Some("json") => transcript.to_json(texts, labels),
         Some("vtt") if args.word_level && !args.anonymize => transcript.to_vtt_words(labels),
         Some("vtt") => transcript.to_vtt(texts, labels),
         Some("docx") if args.timestamps => transcript.to_docx_paragraphs_timed(texts, labels).join("\n"),
@@ -1708,6 +1724,7 @@ fn export_inner(backend: &Backend, args: ExportArgs) -> anyhow::Result<()> {
 
     match ext(&out).as_deref() {
         Some("srt") => docio::save_text(&out, &transcript.to_srt(texts, labels))?,
+        Some("json") => docio::save_text(&out, &transcript.to_json(texts, labels))?,
         Some("vtt") if args.word_level && !args.anonymize => docio::save_text(&out, &transcript.to_vtt_words(labels))?,
         Some("vtt") => docio::save_text(&out, &transcript.to_vtt(texts, labels))?,
         Some("docx") if args.timestamps => docio::save_docx(&out, &transcript.to_docx_paragraphs_timed(texts, labels))?,
