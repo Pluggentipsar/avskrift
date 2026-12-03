@@ -4,6 +4,12 @@ Vad som kommit i varje version, nyast först. Förhandsversioner (beta) är prov
 stabila version visas som *Latest* bland [releaserna](https://github.com/Pluggentipsar/avskrift/releases).
 Detaljer finns i release-anteckningarna (`docs/RELEASE-*.md`) och stegdokumenten (`docs/ARBETSYTA-STEG-*.md`).
 
+- **Talare i långa inspelningar (0.8.0-beta.8, förhandsrelease)** — välj 1–20 talare, dela upp
+  talarna igen på några sekunder utan att transkribera om, namnförslag när talarna säger sitt namn,
+  förlopp och snabbare uppdelning efter röst, och JSON-export för andra program.
+  Se [release-anteckningarna](RELEASE-0.8.0-beta.8.md).
+  [Hämta förhandsreleasen](https://github.com/Pluggentipsar/avskrift/releases/tag/v0.8.0-beta.8).
+
 - **Skilj på deltagarna i möten (0.8.0-beta.7, förhandsrelease)** — övriga deltagare delas upp
   efter röst när mötet är klart, får namn ur deltagarlistan och kan slås ihop om samma person blivit
   två. Se [release-anteckningarna](RELEASE-0.8.0-beta.7.md).
